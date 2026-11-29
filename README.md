@@ -49,7 +49,10 @@ The patched code is marked `LOCAL PATCH` in the source.
 7. **Flash pulled ESPHome nodes.** A pull that changes a node configuration under `esphome/` compiles
    and flashes that node over the air through Home Assistant's ESPHome dashboard link, one node at a
    time; a change in a subdirectory of `esphome/` flashes every node. The first failure stops the
-   rest and raises a notification. The admin service `git_ha_ppens.flash_esphome` retries.
+   rest and raises a notification. A node must be connected before upload and return with
+   the builder's ESPHome version and its previously available entities. An interrupted
+   upload or boot check stops the batch when Home Assistant starts again. Busy voice/media
+   devices wait until idle. The admin service `git_ha_ppens.flash_esphome` retries.
 8. **Stop the file watcher with Home Assistant.** The file watcher stops when Home Assistant stops,
    so a restart no longer logs "Event loop is closed" errors.
 
@@ -57,6 +60,16 @@ The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, 
 `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never reads (such as
 `Makefile`, `tests/` or CI configuration). In a repository laid out differently, more pulls end in a
 restart.
+
+An optional YAML setting defers ESPHome work until a binary sensor is explicitly on:
+
+```yaml
+git_ha_ppens:
+  esphome_guard: binary_sensor.firmware_updates_allowed
+```
+
+Missing, unknown, unavailable and off states defer the queue. State changes resume it
+automatically; the guard and device activity are checked again after compilation, before OTA.
 
 ## Versions and tags
 

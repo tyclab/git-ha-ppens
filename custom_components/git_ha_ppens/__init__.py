@@ -59,6 +59,7 @@ from .const import (
 )
 from .coordinator import GitHaPpensCoordinator
 from .deploy import (
+    ESPHOME_GUARD,
     async_init_applied,
     async_plan_pull,
     async_queue_esphome,
@@ -76,6 +77,17 @@ from .git_manager import (
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
+
+CONFIG_SCHEMA = vol.Schema(
+    {DOMAIN: vol.Schema({vol.Optional("esphome_guard"): cv.entity_id})},
+    extra=vol.ALLOW_EXTRA,
+)
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """An optional binary sensor permits OTA only while explicitly on."""
+    hass.data[ESPHOME_GUARD] = config.get(DOMAIN, {}).get("esphome_guard")
+    return True
 
 # LOCAL PATCH (tycstation): node config file names under esphome/, or * for every node.
 SERVICE_FLASH_ESPHOME_SCHEMA = vol.Schema(
