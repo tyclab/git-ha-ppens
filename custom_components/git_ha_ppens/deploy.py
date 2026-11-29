@@ -334,9 +334,10 @@ def _available(hass: HomeAssistant, entity_id: str) -> bool:
 
 
 class _Deferred(Exception):
-    def __init__(self, entities: list[str]) -> None:
+    def __init__(self, entities: list[str], name: str) -> None:
         super().__init__("waiting for " + ", ".join(entities))
         self.entities = entities
+        self.name = name
 
 
 def _check_safe(hass: HomeAssistant, name: str = "") -> None:
@@ -352,7 +353,7 @@ def _check_safe(hass: HomeAssistant, name: str = "") -> None:
             if state is None or state.state not in allowed:
                 blocked.append(entity_id)
     if blocked:
-        raise _Deferred(blocked)
+        raise _Deferred(blocked, name)
 
 
 def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
@@ -367,6 +368,12 @@ def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
 
     hass.data[ESPHOME_WAIT] = async_track_state_change_event(hass, deferred.entities, changed)
     _LOGGER.info("ESPHome apply: %s", deferred)
+    # The interlock may have cleared while the interrupted-upload marker was saved.
+    try:
+        _check_safe(hass, deferred.name)
+    except _Deferred:
+        return
+    changed(None)
 
 
 async def _came_back(hass: HomeAssistant, name: str, before: tuple[bool, str, str],
