@@ -159,8 +159,7 @@ class GitManager:
             try:
                 stdout_bytes, stderr_bytes = await process.communicate()
             except asyncio.CancelledError:
-                # A timed-out approval fetch must not leave an owned SSH/git
-                # process behind for every later automatic retry.
+                # Cancelling a Git operation must not leave its process behind.
                 if process.returncode is None:
                     process.kill()
                 await process.wait()

@@ -57,8 +57,9 @@ The patched code is marked `LOCAL PATCH` in the source.
    node, including work queued by a concurrent pull. A pull that needs a Home Assistant restart
    waits for the active batch; an uncertain upload blocks that restart because closing the
    dashboard connection does not cancel the builder's job. Interrupted uploads and boot checks
-   stop at startup. Check the builder and node before using the admin service
-   `git_ha_ppens.flash_esphome` to retry an uncertain upload.
+   stop at startup. The failure and held-restart notices explain that a later merge cannot
+   clear an uncertain upload. Check the builder and node before using the admin service
+   `git_ha_ppens.flash_esphome` to retry that node and resume the pending batch.
 8. **Stop the file watcher with Home Assistant.** The file watcher stops when Home Assistant stops,
    so a restart no longer logs "Event loop is closed" errors.
 
@@ -92,33 +93,11 @@ A legacy node without that sensor is never skipped: its first upload must bring 
 and its value must match before another node proceeds. An existing but stale or unreadable
 fingerprint holds the queue.
 
-The optional `esphome_compiler` mapping binds compilation and upload to a successful
-all-node CI job for the full source commit and the immutable compiler image:
-
-```yaml
-git_ha_ppens:
-  esphome_compiler:
-    approval_ref: refs/heads/esphome-approvals
-    prometheus_url: http://prometheus.example:9090
-    query: 'container_last_seen{host="builder-host",name="esphome"}'
-```
-
-CI publishes `approvals/<full-source-sha>.json` on the dedicated protected ref after
-the real compile job succeeds. Each record names `source_sha`, `compiler_image`,
-`pipeline_id`, `job_id`, `job_name: compile:esphome`, `job_status: success` and the
-sorted `configurations` list of all tracked root node YAML files. The ref contains
-only approval records and a CI configuration that disables its own pipelines.
-It uses the existing Git reader identity and never changes the source checkout.
-
-Prometheus must report one healthy matching cAdvisor target with an immutable image.
-The observation deadline comes from that target's scrape interval plus timeout.
-Immediately before upload, the observation must also postdate compilation; a cached
-sample waits for the next scrape without recompiling. Dirty firmware inputs, a
-changed source or image, or missing evidence hold the queue and resume through its
-existing retry timer when matching approval and observation become available. CI
-must revalidate held pairs through its existing event or scheduled jobs. Monitoring
-cannot make image replacement atomic with upload: a replacement after the final
-scrape remains a race. This check proves the most recent observed builder identity.
+Each node must compile successfully in the Device Builder before upload. Local firmware
+inputs must be committed and the source must remain unchanged during compilation; an
+unreadable or changed source holds the queue and retries through the existing timer.
+The running image is verified against the Builder's compiled artifact, independently
+of the toolchain used by the configuration repository's CI.
 
 ## Versions and tags
 
