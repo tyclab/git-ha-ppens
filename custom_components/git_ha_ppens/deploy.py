@@ -15,18 +15,24 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import logging
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components import persistent_notification
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 
 from .apply_plan import ESPHOME_ALL, ESPHOME_DIR, HA_WRITTEN, Plan, build_plan, read_changes
 from .const import DOMAIN
 from .git_manager import GitManager
+from .esphome_compiler import (
+    CompilerHold, ESPHOME_COMPILER as ESPHOME_COMPILER, ESPHOME_GIT, async_check_compiler,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _LOCK = f"{DOMAIN}_apply_lock"
@@ -44,11 +50,18 @@ ESPHOME_QUEUE_LOCK = f"{DOMAIN}_esphome_queue_lock"
 ESPHOME_GUARD = f"{DOMAIN}_esphome_guard"
 ESPHOME_WAIT = f"{DOMAIN}_esphome_wait"
 ESPHOME_FAILED_ID = f"{DOMAIN}_esphome_failed"
+ESPHOME_NOTIFY = f"{DOMAIN}_esphome_notify"
+ESPHOME_STATUS_SIGNAL = f"{DOMAIN}_esphome_status"
+ESPHOME_NOTIFY_LOCK = f"{DOMAIN}_esphome_notify_lock"
+ESPHOME_NOTIFY_TAG = "git-ha-ppens-esphome"
 EVENT_ESPHOME = f"{DOMAIN}_esphome"
 COMPILE_TIMEOUT = 1800  # a first build after an ESPHome bump compiles the framework
 UPLOAD_TIMEOUT = 600
 ONLINE_TIMEOUT = 300  # the new firmware has to boot and reconnect to HA's API
 ONLINE_POLL = 1
+# ESPHome safe_mode marks the default boot good after one minute. A single
+# reconnect does not prove that the application survived that startup interval.
+BOOT_STABLE_SECONDS = 60
 # Template, platform, rest and intent_script reloads report bad config only here.
 WATCHED_LOGGERS = (
     "homeassistant.config",
@@ -60,6 +73,7 @@ WATCHED_LOGGERS = (
 async def async_init_applied(hass: HomeAssistant, git: GitManager) -> None:
     """Once per run, before the first pull: at boot HA has just loaded HEAD. ESPHome
     nodes a restart cut off (or a pull before it owed) are flashed once HA has started."""
+    hass.data[ESPHOME_GIT] = git
     if not hass.data.get(APPLIED):
         hass.data[APPLIED] = await git.get_head_sha()
         async_schedule_esphome(hass)
@@ -200,6 +214,18 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> str | None:
 
 
 async def _restart(hass: HomeAssistant, why: list[str]) -> None:
+    # A pull can arrive while another pull's background firmware task is active.
+    # Serialise our restart with that task, including its boot verification.
+    async with hass.data.setdefault(ESPHOME_LOCK, asyncio.Lock()):
+        state = await _esphome_store(hass).async_load() or {}
+        if state.get("active"):
+            hass.data[RESTART_OWED] = "an ESPHome upload may still be running in the Device Builder"
+            _LOGGER.error("Pull apply: restart held: %s", hass.data[RESTART_OWED])
+            return
+        await _restart_now(hass, why)
+
+
+async def _restart_now(hass: HomeAssistant, why: list[str]) -> None:
     _LOGGER.warning("Pull apply: restarting Home Assistant (%s)", "; ".join(why))
     try:
         await hass.services.async_call("homeassistant", "restart", blocking=True)
@@ -273,6 +299,10 @@ async def async_queue_esphome(hass: HomeAssistant, configurations: list[str]) ->
         store = _esphome_store(hass)
         state = await store.async_load() or {}
         state["owed"] = sorted({*state.get("owed", []), *configurations})
+        # A later change or the explicit retry service starts a new attempt;
+        # already-scheduled tasks cannot clear a stopped batch themselves.
+        if not state.get("active"):
+            state.pop("failure", None)
         await store.async_save(state)
 
 
@@ -281,6 +311,58 @@ async def _save_esphome(hass: HomeAssistant, **changes: Any) -> None:
     async with hass.data.setdefault(ESPHOME_QUEUE_LOCK, asyncio.Lock()):
         store = _esphome_store(hass)
         await store.async_save({**(await store.async_load() or {}), **changes})
+
+
+async def async_retry_esphome(hass: HomeAssistant, configurations: list[str]) -> None:
+    """An administrator has checked the builder/node and explicitly asks to retry."""
+    async with hass.data.setdefault(ESPHOME_LOCK, asyncio.Lock()):
+        await _save_esphome(hass, active=None, verifying=None, failure=None)
+        await async_queue_esphome(hass, configurations)
+    async_schedule_esphome(hass)
+
+
+async def _set_esphome_status(hass: HomeAssistant, status: str, *, reason: str = "",
+                              configuration: str = "", actionable: bool = False) -> None:
+    """The persisted fact is the source for the sensor and fault delivery."""
+    async with hass.data.setdefault(ESPHOME_QUEUE_LOCK, asyncio.Lock()):
+        store = _esphome_store(hass)
+        state = await store.async_load() or {}
+        fact = {"state": status, "reason": reason, "configuration": configuration,
+                "configurations": sorted({*state.get("owed", []), *state.get("remaining", [])}),
+                "actionable": actionable}
+        state["status"] = fact
+        await store.async_save(state)
+    async_dispatcher_send(hass, ESPHOME_STATUS_SIGNAL, fact)
+    await _notify_esphome_status(hass)
+
+
+async def _notify_esphome_status(hass: HomeAssistant) -> None:
+    """Deliver each saved fault once; a restart retries an undelivered fact."""
+    if not (service := hass.data.get(ESPHOME_NOTIFY)):
+        return
+    async with hass.data.setdefault(ESPHOME_NOTIFY_LOCK, asyncio.Lock()):
+        state = await _esphome_store(hass).async_load() or {}
+        fact = state.get("status", {})
+        previous = state.get("notified_fact")
+        active = fact.get("actionable") and fact.get("state") in ("failed", "waiting")
+        if (active and previous == fact) or (not active and not previous):
+            return
+        domain, action = service.split(".", 1)
+        if not hass.services.has_service(domain, action):
+            _LOGGER.error("ESPHome fault delivery: configured service %s is unavailable", service)
+            return
+        payload = {"message": "clear_notification", "data": {"tag": ESPHOME_NOTIFY_TAG}}
+        if active:
+            payload = {"title": f"ESPHome update {fact['state']}",
+                       "message": f"{fact.get('configuration') or 'Queue'}: {fact['reason']}\n"
+                                  + "Not completed: " + ", ".join(fact["configurations"]),
+                       "data": {"tag": ESPHOME_NOTIFY_TAG, "priority": "high"}}
+        try:
+            await hass.services.async_call(domain, action, payload, blocking=True)
+        except Exception:  # noqa: BLE001 - retain the undelivered fact for the next invocation/start
+            _LOGGER.exception("ESPHome fault delivery failed through %s", service)
+            return
+        await _save_esphome(hass, notified_fact=fact if active else None)
 
 
 @callback
@@ -335,17 +417,73 @@ def _available(hass: HomeAssistant, entity_id: str) -> bool:
 
 
 class _Deferred(Exception):
-    def __init__(self, entities: list[str], name: str) -> None:
-        super().__init__("waiting for " + ", ".join(entities))
+    def __init__(self, entities: list[str], name: str, *, unexpected: bool = False,
+                 reason: str = "", check: Any = None) -> None:
+        super().__init__(reason or "waiting for " + ", ".join(entities))
         self.entities = entities
         self.name = name
+        self.unexpected = unexpected
+        self.check = check
+
+
+class _Unchanged(Exception):
+    """The exact compiled image is already running; there is nothing to upload."""
+
+
+def _require_connected(hass: HomeAssistant, name: str) -> tuple[bool, str, str]:
+    if not (firmware := _firmware(hass, name)) or not firmware[0]:
+        raise _Deferred(_node_entities(hass, name), name, unexpected=True,
+                        reason=f"{name} is not connected to HA; no upload attempted",
+                        check=lambda: _require_connected(hass, name))
+    return firmware
+
+
+def _node_identity(hass: HomeAssistant, name: str) -> str | None:
+    """Read a current native packet. None means this is legacy firmware, not a skip."""
+    from aioesphomeapi import TextSensorInfo, TextSensorState  # noqa: PLC0415
+
+    _require_connected(hass, name)
+    if not (entry := _node_entry(hass, name)):
+        raise _Deferred([], name, unexpected=True, reason=f"{name}: native API entry is missing")
+    data = entry.runtime_data
+    infos = [info for info in data.info.get(TextSensorInfo, {}).values()
+             if info.object_id == "firmware_fingerprint"]
+    if not infos:
+        return None
+    if len(infos) == 1:
+        info = infos[0]
+        key = (TextSensorState, info.device_id, info.key)
+        state = data.state.get(TextSensorState, {}).get((info.device_id, info.key))
+        if key not in data.stale_state and state is not None and re.fullmatch(r"[0-9a-f]{64}", state.state):
+            return state.state
+    raise _Deferred(_node_entities(hass, name), name, unexpected=True,
+                    reason=f"{name}: firmware fingerprint is missing, stale or invalid; no upload attempted",
+                    check=lambda: _node_identity(hass, name))
+
+
+async def _compiled_identity(dashboard: Any, configuration: str) -> str:
+    try:
+        async with asyncio.timeout(COMPILE_TIMEOUT):
+            identity = await dashboard.api.request("GET", "build-identity", params={"configuration": configuration})
+        value = identity.get("app_elf_sha256", "")
+        if identity.get("configuration") != configuration or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("missing or invalid compiled ESP32 fingerprint")
+        return value
+    except Exception as err:  # noqa: BLE001 - no trustworthy image means no upload
+        raise _Deferred([], "", unexpected=True,
+                        reason=f"{configuration}: compiled image identity unavailable ({type(err).__name__}); no upload attempted") from err
 
 
 def _check_safe(hass: HomeAssistant, name: str = "") -> None:
     blocked = []
+    unexpected = False
+    problem = ""
     if guard := hass.data.get(ESPHOME_GUARD):
         if not hass.states.is_state(guard, "on"):
             blocked.append(guard)
+            state = hass.states.get(guard)
+            unexpected = state is None or state.state not in ("on", "off") or bool(state.attributes.get("problem"))
+            problem = str(state.attributes.get("problem") or "") if state else ""
     for entity_id in _node_entities(hass, name):
         domain = entity_id.split(".", 1)[0]
         if domain in ("assist_satellite", "media_player"):
@@ -354,10 +492,12 @@ def _check_safe(hass: HomeAssistant, name: str = "") -> None:
             if state is None or state.state not in allowed:
                 blocked.append(entity_id)
     if blocked:
-        raise _Deferred(blocked, name)
+        reason = "waiting for " + ", ".join(blocked) + (f": {problem}" if problem else "")
+        raise _Deferred(blocked, name, unexpected=unexpected, reason=reason,
+                        check=lambda: _check_safe(hass, name))
 
 
-def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
+async def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
     if unsub := hass.data.pop(ESPHOME_WAIT, None):
         unsub()
 
@@ -367,31 +507,99 @@ def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
             unsub()
         async_schedule_esphome(hass)
 
-    hass.data[ESPHOME_WAIT] = async_track_state_change_event(hass, deferred.entities, changed)
+    listener = async_track_state_change_event(hass, deferred.entities, changed)
+    hass.data[ESPHOME_WAIT] = listener
+    state = await _esphome_store(hass).async_load() or {}
+    previous_wait = state.get("wait") or {}
+    reason = str(deferred)
+    since = previous_wait.get("since") if previous_wait.get("reason") == reason else None
+    since = since or datetime.now(UTC).timestamp()
+    await _save_esphome(hass, wait={"since": since, "reason": reason})
+    # Native activity gets the same deadline as a node's return. Deliberate
+    # binary-guard holds are indefinite and silent; unknown inputs are faults.
+    busy = any(entity != hass.data.get(ESPHOME_GUARD) for entity in deferred.entities)
+    overdue = datetime.now(UTC).timestamp() - since >= ONLINE_TIMEOUT
+    await _set_esphome_status(hass, "waiting", reason=reason,
+                              actionable=deferred.unexpected or (busy and overdue))
+    if (busy or deferred.unexpected) and hass.data.get(ESPHOME_WAIT) is listener:
+        handle = asyncio.get_running_loop().call_later(
+            ONLINE_TIMEOUT if overdue else max(0, ONLINE_TIMEOUT - (datetime.now(UTC).timestamp() - since)), changed, None)
+
+        @callback
+        def cancel_wait() -> None:
+            listener()
+            handle.cancel()
+
+        hass.data[ESPHOME_WAIT] = cancel_wait
     _LOGGER.info("ESPHome apply: %s", deferred)
     # The interlock may have cleared while the interrupted-upload marker was saved.
+    if deferred.check is None:
+        return
     try:
-        _check_safe(hass, deferred.name)
+        deferred.check()
     except _Deferred:
         return
     changed(None)
 
 
-async def _came_back(hass: HomeAssistant, name: str, before: tuple[bool, str, str],
-                     expected: str, entities: list[str]) -> bool:
-    """Require the expected version, a reboot witness and the previously available entities."""
-    dropped = False
+async def _came_back(hass: HomeAssistant, name: str, expected: str, expected_hash: str) -> bool:
+    """Require a stable boot and fresh native packets, including deep-sleep nodes."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ONLINE_TIMEOUT
-    while loop.time() < deadline:
-        now = _firmware(hass, name)
-        if now is not None:
-            dropped = dropped or not now[0]
-            if (now[0] and now[2] == expected and (dropped or now[1] != before[1])
-                    and all(_available(hass, entity) for entity in entities)):
-                return True
-        await asyncio.sleep(ONLINE_POLL)
-    return False
+    stable_since = None
+    disconnected = False
+    data = None
+
+    @callback
+    def lost_connection() -> None:
+        nonlocal disconnected
+        disconnected = True
+
+    try:
+        while loop.time() < deadline:
+            now = _firmware(hass, name)
+            if now is not None:
+                if stable_since is not None and (disconnected or not now[0]):
+                    return False
+                try:
+                    identity_matches = _node_identity(hass, name) == expected_hash
+                except _Deferred:
+                    identity_matches = False
+                if stable_since is not None and not identity_matches:
+                    return False
+                if now[0] and now[2] == expected and identity_matches:
+                    if stable_since is None:
+                        stable_since = loop.time()
+                        if entry := _node_entry(hass, name):
+                            data = entry.runtime_data
+                            data.disconnect_callbacks.add(lost_connection)
+                    # Removed entities are no longer subscriptions in HA. Cached
+                    # deep-sleep values can look available, but remain stale until
+                    # RuntimeEntryData.async_update_state receives a real packet.
+                    if (_fresh_readings(hass, name)
+                            and all(_available(hass, entity) for entity in _node_entities(hass, name))
+                            and loop.time() - stable_since >= BOOT_STABLE_SECONDS):
+                        return True
+            await asyncio.sleep(ONLINE_POLL)
+        return False
+    finally:
+        if data is not None:
+            data.disconnect_callbacks.discard(lost_connection)
+
+
+def _fresh_readings(hass: HomeAssistant, name: str) -> bool:
+    from aioesphomeapi import CameraState, Event  # noqa: PLC0415
+
+    if not (entry := _node_entry(hass, name)):
+        return False
+    data = entry.runtime_data
+    # Event/camera subscriptions do not promise an initial state. A valid NaN
+    # sensor packet is still a fresh reading, unlike a restored unknown value.
+    keys = [key for key in data.state_subscriptions if key[0] not in (CameraState, Event)]
+    return bool(keys) and all(
+        key not in data.stale_state and (key[1], key[2]) in data.state.get(key[0], {})
+        for key in keys
+    )
 
 
 async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) -> str | None:
@@ -399,9 +607,11 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
     configuration, name = device["configuration"], device["name"]
     lines: deque[str] = deque(maxlen=15)
     try:
+        _require_connected(hass, name)
         _check_safe(hass, name)
-        if not (before := _firmware(hass, name)) or not before[0]:
-            return f"{name} is not connected to HA; no upload attempted"
+        _node_identity(hass, name)  # stale or missing reading holds before any compile
+        compiler = await async_check_compiler(hass)
+        await _set_esphome_status(hass, "running", configuration=configuration)
         if dashboard.supports_build_queue:
             async with asyncio.timeout(COMPILE_TIMEOUT):
                 compiled = await dashboard.api.compile(configuration, lines.append)
@@ -411,31 +621,43 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
                     compiled = await dashboard.api.compile(configuration, lines.append)
         if not compiled:
             return "compile failed:\n" + "\n".join(lines)
+        compiled_at = datetime.now(UTC).timestamp()
         devices = (await dashboard.api.get_devices())["configured"]
         expected = next((d.get("current_version") for d in devices if d["configuration"] == configuration), None)
         if not expected:
             return "Device Builder did not report the compiled ESPHome version; no upload attempted"
-        before = _firmware(hass, name)
-        if before is None or not before[0]:
-            return f"{name} is not connected to HA; no upload attempted"
-        entities = [entity for entity in _node_entities(hass, name) if _available(hass, entity)]
+        expected_hash = await _compiled_identity(dashboard, configuration)
+        _require_connected(hass, name)
+        if _node_identity(hass, name) == expected_hash:
+            raise _Unchanged
         _check_safe(hass, name)
         await _save_esphome(hass, active=configuration)
+        await async_check_compiler(hass, compiler, not_before=compiled_at, poll_interval=ONLINE_POLL)
         # Saving the interrupted-upload marker yields; check the interlock at the write boundary too.
         _check_safe(hass, name)
+        _require_connected(hass, name)
+        _node_identity(hass, name)
         lines.clear()
         async with asyncio.timeout(UPLOAD_TIMEOUT):
             uploaded = await dashboard.api.upload(configuration, "OTA", lines.append)
         if not uploaded:
-            return "upload failed:\n" + "\n".join(lines)
-        if not await _came_back(hass, name, before, expected, entities):
+            return "upload failed; Device Builder may still be uploading; check it before retrying:\n" + "\n".join(lines)
+        await _save_esphome(hass, active=None, verifying=configuration)
+        if not await _came_back(hass, name, expected, expected_hash):
             return (f"flashed, but {name} did not reconnect to HA with ESPHome {expected} "
-                    f"and its available entities within {ONLINE_TIMEOUT} s")
+                    f"and expected firmware fingerprint with fresh readings and a stable boot within {ONLINE_TIMEOUT} s")
+    except _Unchanged:
+        raise
+    except CompilerHold as err:
+        await _save_esphome(hass, active=None)
+        raise _Deferred([], name, unexpected=True, reason=str(err)) from err
     except _Deferred:
         await _save_esphome(hass, active=None)
         raise
     except Exception as err:  # noqa: BLE001 - timeouts and dashboard errors fail the node
-        return f"{type(err).__name__}: {err}"
+        state = await _esphome_store(hass).async_load() or {}
+        uncertain = "; Device Builder may still be uploading; check it before retrying" if state.get("active") else ""
+        return f"{type(err).__name__}: {err}{uncertain}"
     return None
 
 
@@ -446,24 +668,30 @@ def _report(hass: HomeAssistant, configuration: str, result: str, reason: str = 
 
 
 async def async_flash_esphome(hass: HomeAssistant) -> None:
-    """Flash the owed nodes one at a time; a node leaves the list once it is back
-    online. The first failure stops the rest and clears the list (retry with the
-    flash_esphome service or a new change). Interrupted uploads stop at boot."""
+    """Process nodes serially; keep failed and interrupted batches for an explicit retry."""
     async with hass.data.setdefault(ESPHOME_LOCK, asyncio.Lock()):
         if unsub := hass.data.pop(ESPHOME_WAIT, None):
             unsub()
         store = _esphome_store(hass)
         state = await store.async_load() or {}
+        if status := state.get("status"):
+            async_dispatcher_send(hass, ESPHOME_STATUS_SIGNAL, status)
+            await _notify_esphome_status(hass)
+        if state.get("failure"):
+            failure = state["failure"]
+            _failure_notification(hass, failure["configuration"], state.get("remaining", []), failure["reason"])
+            return
         owed = sorted({*state.get("owed", []), *state.get("remaining", [])})
-        if active := state.get("active"):
+        if active := state.get("active") or state.get("verifying"):
             await _failed(hass, active, owed, "upload or boot verification was interrupted; check the node before retrying")
             return
         if not owed:
+            await _set_esphome_status(hass, "idle")
             return
         try:
             _check_safe(hass)
         except _Deferred as deferred:
-            _defer(hass, deferred)
+            await _defer(hass, deferred)
             return
         dashboard = _dashboard(hass)
         try:
@@ -480,13 +708,14 @@ async def async_flash_esphome(hass: HomeAssistant) -> None:
                 title="git-ha-ppens: ESPHome flash waiting",
                 notification_id=ESPHOME_FAILED_ID,
             )
+            await _set_esphome_status(hass, "waiting", reason=f"Device Builder unavailable: {err}", actionable=True)
             return
         # Separate this batch from nodes arriving during its compile/upload awaits.
         async with hass.data.setdefault(ESPHOME_QUEUE_LOCK, asyncio.Lock()):
             state = await store.async_load() or {}
             batch = {*state.get("owed", []), *state.get("remaining", [])}
             queue = sorted(devices) if ESPHOME_ALL in batch else sorted(batch)
-            await store.async_save({"owed": [], "remaining": queue, "active": None})
+            await store.async_save({**state, "owed": [], "remaining": queue, "active": None})
         for index, configuration in enumerate(queue):
             device = devices.get(configuration)
             if device is None:
@@ -494,29 +723,45 @@ async def async_flash_esphome(hass: HomeAssistant) -> None:
                 _report(hass, configuration, "skipped", "not a Device Builder node")
             else:
                 _LOGGER.info("ESPHome apply: flashing %s", configuration)
+                result = "flashed"
                 try:
                     failure = await _flash(hass, dashboard, device)
+                except _Unchanged:
+                    failure, result = None, "unchanged"
                 except _Deferred as deferred:
-                    _defer(hass, deferred)
+                    await _defer(hass, deferred)
                     return
                 if failure:
                     rest = queue[index + 1:]
                     await _failed(hass, configuration, rest, failure)
                     return
-                _LOGGER.info("ESPHome apply: %s flashed and back online: %s", configuration,
+                _LOGGER.info("ESPHome apply: %s %s: %s", configuration, result,
                              _firmware(hass, device["name"]))
-                _report(hass, configuration, "flashed")
-            await _save_esphome(hass, remaining=queue[index + 1:], active=None)
+                _report(hass, configuration, result)
+            await _save_esphome(hass, remaining=queue[index + 1:], active=None, verifying=None)
         persistent_notification.async_dismiss(hass, ESPHOME_FAILED_ID)
+        await _save_esphome(hass, wait=None)
+        await _set_esphome_status(hass, "idle")
 
 
 async def _failed(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str) -> None:
-    await _save_esphome(hass, owed=[], remaining=[], active=None)
+    async with hass.data.setdefault(ESPHOME_QUEUE_LOCK, asyncio.Lock()):
+        store = _esphome_store(hass)
+        state = await store.async_load() or {}
+        remaining = sorted(({*remaining, *state.get("owed", []), *state.get("remaining", [])}) - {configuration})
+        await store.async_save({**state, "remaining": [configuration, *remaining], "verifying": None,
+                               "failure": {"configuration": configuration, "reason": reason}})
     _LOGGER.error("ESPHome apply: %s failed, not flashed: %s; %s", configuration, remaining or "none", reason)
     _report(hass, configuration, "failed", reason)
+    await _set_esphome_status(hass, "failed", configuration=configuration, reason=reason, actionable=True)
+    _failure_notification(hass, configuration, remaining, reason)
+
+
+def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str) -> None:
+    remaining = [node for node in remaining if node != configuration]
     persistent_notification.async_create(
         hass,
-        f"{configuration} was not flashed: {reason}\n\n"
+        f"{configuration} update was not verified: {reason}\n\n"
         + (f"Not flashed either: {', '.join(remaining)}\n\n" if remaining else "")
         + "Fix and merge, or retry with the git_ha_ppens.flash_esphome service.",
         title="git-ha-ppens: ESPHome flash failed",

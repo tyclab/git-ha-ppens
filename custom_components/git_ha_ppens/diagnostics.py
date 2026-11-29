@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import CONF_AUTH_TOKEN, CONF_REMOTE_URL, CONF_SSH_KEY_PATH, DOMAIN
 from .git_manager import GitManager
+from .deploy import _esphome_store
 
 
 async def async_get_config_entry_diagnostics(
@@ -23,6 +24,7 @@ async def async_get_config_entry_diagnostics(
 
     diagnostics: dict[str, Any] = {
         "config_entry": _redact_config(dict(entry.data)),
+        "esphome": await _esphome_store(hass).async_load() or {},
     }
 
     if git_manager:

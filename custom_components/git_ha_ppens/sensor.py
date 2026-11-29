@@ -12,13 +12,15 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import GitHaPpensCoordinator
 from .git_manager import GitStatus
+from .deploy import ESPHOME_STATUS_SIGNAL, _esphome_store
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -151,6 +153,33 @@ async def async_setup_entry(
         GitHaPpensSensor(coordinator, description, entry)
         for description in SENSOR_DESCRIPTIONS
     )
+    async_add_entities([ESPHomeStatusSensor(entry)])
+
+
+class ESPHomeStatusSensor(SensorEntity):
+    """A durable failed/waiting queue, independent of the ephemeral notification."""
+
+    _attr_has_entity_name = True
+    _attr_name = "ESPHome status"
+    _attr_icon = "mdi:chip"
+    _attr_should_poll = False
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        self._attr_unique_id = f"{entry.entry_id}_esphome_status"
+        self._attr_suggested_object_id = "git_ha_ppens_esphome_status"
+        self._attr_device_info = {"identifiers": {(DOMAIN, entry.entry_id)}}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(async_dispatcher_connect(self.hass, ESPHOME_STATUS_SIGNAL, self._status_changed))
+        state = await _esphome_store(self.hass).async_load() or {}
+        self._status_changed(state.get("status") or {"state": "idle"})
+
+    @callback
+    def _status_changed(self, fact: dict) -> None:
+        self._attr_native_value = fact["state"]
+        self._attr_extra_state_attributes = {key: value for key, value in fact.items() if key != "state"}
+        self.async_write_ha_state()
 
 
 class GitHaPpensSensor(

@@ -70,14 +70,15 @@ NOTHING_FILES = frozenset({
 # local component changed, so every node the builder knows.
 ESPHOME_DIR = "esphome/"
 ESPHOME_ALL = "*"
-_ESPHOME_REPO_ONLY = ("secrets.yaml",)
 
 
 def esphome_node(path: str) -> str | None:
-    """The node config (`<node>.yaml`) a changed path flashes, ESPHOME_ALL, or None."""
+    """The node config (`<node>.yaml`) a changed path selects, ESPHOME_ALL, or None."""
     if not path.startswith(ESPHOME_DIR):
         return None
     rest = path[len(ESPHOME_DIR):]
+    if rest == "secrets.yaml":
+        return None
     name = rest.rsplit("/", 1)[-1]
     if any(part.startswith(".") for part in rest.split("/")):  # .gitignore, builder state
         return None
@@ -85,9 +86,11 @@ def esphome_node(path: str) -> str | None:
         return None
     if "/" in rest:
         return ESPHOME_ALL
-    if rest.endswith((".yaml", ".yml")) and rest not in _ESPHOME_REPO_ONLY:
+    if rest.endswith((".yaml", ".yml")):
         return rest
-    return None
+    # Root assets (for example the voice node's embedded audio) can change an
+    # image too. Compilation plus the exact-image comparison selects real uploads.
+    return ESPHOME_ALL
 
 
 # Inputs before their consumers, automations last so they see the rest.
