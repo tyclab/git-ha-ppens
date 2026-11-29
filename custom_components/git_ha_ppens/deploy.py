@@ -588,14 +588,15 @@ async def _came_back(hass: HomeAssistant, name: str, expected: str, expected_has
 
 
 def _fresh_readings(hass: HomeAssistant, name: str) -> bool:
-    from aioesphomeapi import CameraState, Event  # noqa: PLC0415
+    from aioesphomeapi import CameraState, EntityState, Event  # noqa: PLC0415
 
     if not (entry := _node_entry(hass, name)):
         return False
     data = entry.runtime_data
-    # Event/camera subscriptions do not promise an initial state. A valid NaN
-    # sensor packet is still a fresh reading, unlike a restored unknown value.
-    keys = [key for key in data.state_subscriptions if key[0] not in (CameraState, Event)]
+    # Buttons subscribe with the generic EntityState but never send a packet.
+    # Event/camera subscriptions do not promise an initial state either. A valid
+    # NaN sensor packet is still a fresh reading, unlike a restored unknown value.
+    keys = [key for key in data.state_subscriptions if key[0] not in (CameraState, EntityState, Event)]
     return bool(keys) and all(
         key not in data.stale_state and (key[1], key[2]) in data.state.get(key[0], {})
         for key in keys
