@@ -330,7 +330,8 @@ def _node_entities(hass: HomeAssistant, name: str) -> list[str]:
 
 def _available(hass: HomeAssistant, entity_id: str) -> bool:
     state = hass.states.get(entity_id)
-    return state is not None and state.state not in ("unknown", "unavailable")
+    # An available sensor can have no value (for example radar distance with no target).
+    return state is not None and state.state != "unavailable"
 
 
 class _Deferred(Exception):
