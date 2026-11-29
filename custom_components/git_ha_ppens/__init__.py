@@ -60,11 +60,12 @@ from .const import (
 from .coordinator import GitHaPpensCoordinator
 from .deploy import (
     ESPHOME_GUARD,
+    ESPHOME_NOTIFY,
+    ESPHOME_COMPILER,
     async_init_applied,
     async_plan_pull,
-    async_queue_esphome,
+    async_retry_esphome,
     async_schedule_apply,
-    async_schedule_esphome,
 )
 from .file_watcher import GitFileWatcher
 from .git_manager import (
@@ -79,7 +80,13 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
 CONFIG_SCHEMA = vol.Schema(
-    {DOMAIN: vol.Schema({vol.Optional("esphome_guard"): cv.entity_id})},
+    {DOMAIN: vol.Schema({vol.Optional("esphome_guard"): cv.entity_id,
+                         vol.Optional("esphome_notify"): cv.service,
+                         vol.Optional("esphome_compiler"): vol.Schema({
+                             vol.Required("approval_ref"): vol.Match(r"^refs/heads/[A-Za-z0-9_./-]+$"),
+                             vol.Required("prometheus_url"): cv.url,
+                             vol.Required("query"): cv.string,
+                         })})},
     extra=vol.ALLOW_EXTRA,
 )
 
@@ -87,6 +94,8 @@ CONFIG_SCHEMA = vol.Schema(
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """An optional binary sensor permits OTA only while explicitly on."""
     hass.data[ESPHOME_GUARD] = config.get(DOMAIN, {}).get("esphome_guard")
+    hass.data[ESPHOME_NOTIFY] = config.get(DOMAIN, {}).get("esphome_notify")
+    hass.data[ESPHOME_COMPILER] = config.get(DOMAIN, {}).get("esphome_compiler")
     return True
 
 # LOCAL PATCH (tycstation): node config file names under esphome/, or * for every node.
@@ -603,8 +612,7 @@ def _register_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def async_handle_flash_esphome(call: ServiceCall) -> None:
         """Owe the named node configs a flash and run it (deploy.async_flash_esphome)."""
-        await async_queue_esphome(hass, call.data["configurations"])
-        async_schedule_esphome(hass)
+        await async_retry_esphome(hass, call.data["configurations"])
 
     # LOCAL PATCH (tycstation): Git configuration operations require an administrator.
     if not hass.services.has_service(DOMAIN, SERVICE_COMMIT):

@@ -156,7 +156,15 @@ class GitManager:
                     "GIT_CONFIG_VALUE_0": os.path.realpath(self._repo_path),
                 },
             )
-            stdout_bytes, stderr_bytes = await process.communicate()
+            try:
+                stdout_bytes, stderr_bytes = await process.communicate()
+            except asyncio.CancelledError:
+                # A timed-out approval fetch must not leave an owned SSH/git
+                # process behind for every later automatic retry.
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+                raise
             stdout = stdout_bytes.decode("utf-8", errors="replace").rstrip()
             stderr = (
                 stderr_bytes.decode("utf-8", errors="replace").strip()
