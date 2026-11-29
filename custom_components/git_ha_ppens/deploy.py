@@ -30,9 +30,6 @@ from homeassistant.helpers.storage import Store
 from .apply_plan import ESPHOME_ALL, ESPHOME_DIR, HA_WRITTEN, Plan, build_plan, read_changes
 from .const import DOMAIN
 from .git_manager import GitManager
-from .esphome_compiler import (
-    CompilerHold, ESPHOME_COMPILER as ESPHOME_COMPILER, ESPHOME_GIT, async_check_compiler,
-)
 
 _LOGGER = logging.getLogger(__name__)
 _LOCK = f"{DOMAIN}_apply_lock"
@@ -48,6 +45,7 @@ ESPHOME_STORE = f"{DOMAIN}.esphome_owed"
 ESPHOME_LOCK = f"{DOMAIN}_esphome_lock"
 ESPHOME_QUEUE_LOCK = f"{DOMAIN}_esphome_queue_lock"
 ESPHOME_GUARD = f"{DOMAIN}_esphome_guard"
+ESPHOME_GIT = f"{DOMAIN}_esphome_git"
 ESPHOME_WAIT = f"{DOMAIN}_esphome_wait"
 ESPHOME_FAILED_ID = f"{DOMAIN}_esphome_failed"
 ESPHOME_NOTIFY = f"{DOMAIN}_esphome_notify"
@@ -221,6 +219,16 @@ async def _restart(hass: HomeAssistant, why: list[str]) -> None:
         if state.get("active"):
             hass.data[RESTART_OWED] = "an ESPHome upload may still be running in the Device Builder"
             _LOGGER.error("Pull apply: restart held: %s", hass.data[RESTART_OWED])
+            persistent_notification.async_create(
+                hass,
+                "Home Assistant has not restarted to apply the pulled changes because "
+                f"the upload of {state['active']} may still be running. "
+                "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
+                "to retry this node and resume the pending ESPHome batch. "
+                "A later merge alone does not clear this hold.",
+                title="git-ha-ppens: Restart held by ESPHome upload",
+                notification_id=REFUSED_ID,
+            )
             return
         await _restart_now(hass, why)
 
@@ -603,6 +611,24 @@ def _fresh_readings(hass: HomeAssistant, name: str) -> bool:
     )
 
 
+async def _source_identity(hass: HomeAssistant, name: str, expected: str | None = None) -> str:
+    """Keep the local firmware inputs unchanged between compile and upload."""
+    try:
+        git = hass.data[ESPHOME_GIT]
+        source = await git.get_head_sha()
+        if not source or (expected is not None and source != expected):
+            reason = "firmware source changed during compilation or is unavailable"
+        elif await git._run_git("status", "--porcelain", "--untracked-files=all", "--", "esphome"):
+            reason = "firmware inputs have uncommitted changes"
+        elif source != await git.get_head_sha():
+            reason = "firmware source changed while checking compilation inputs"
+        else:
+            return source
+    except Exception as err:  # noqa: BLE001 - unreadable inputs must not reach upload
+        reason = f"firmware source unavailable ({type(err).__name__})"
+    raise _Deferred([], name, unexpected=True, reason=reason)
+
+
 async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) -> str | None:
     """Compile, upload over the air, wait for the node; why it failed, or None."""
     configuration, name = device["configuration"], device["name"]
@@ -611,7 +637,7 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
         _require_connected(hass, name)
         _check_safe(hass, name)
         _node_identity(hass, name)  # stale or missing reading holds before any compile
-        compiler = await async_check_compiler(hass)
+        source = await _source_identity(hass, name)
         await _set_esphome_status(hass, "running", configuration=configuration)
         if dashboard.supports_build_queue:
             async with asyncio.timeout(COMPILE_TIMEOUT):
@@ -622,7 +648,6 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
                     compiled = await dashboard.api.compile(configuration, lines.append)
         if not compiled:
             return "compile failed:\n" + "\n".join(lines)
-        compiled_at = datetime.now(UTC).timestamp()
         devices = (await dashboard.api.get_devices())["configured"]
         expected = next((d.get("current_version") for d in devices if d["configuration"] == configuration), None)
         if not expected:
@@ -633,7 +658,7 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
             raise _Unchanged
         _check_safe(hass, name)
         await _save_esphome(hass, active=configuration)
-        await async_check_compiler(hass, compiler, not_before=compiled_at, poll_interval=ONLINE_POLL)
+        await _source_identity(hass, name, source)
         # Saving the interrupted-upload marker yields; check the interlock at the write boundary too.
         _check_safe(hass, name)
         _require_connected(hass, name)
@@ -649,9 +674,6 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
                     f"and expected firmware fingerprint with fresh readings and a stable boot within {ONLINE_TIMEOUT} s")
     except _Unchanged:
         raise
-    except CompilerHold as err:
-        await _save_esphome(hass, active=None)
-        raise _Deferred([], name, unexpected=True, reason=str(err)) from err
     except _Deferred:
         await _save_esphome(hass, active=None)
         raise
@@ -680,7 +702,8 @@ async def async_flash_esphome(hass: HomeAssistant) -> None:
             await _notify_esphome_status(hass)
         if state.get("failure"):
             failure = state["failure"]
-            _failure_notification(hass, failure["configuration"], state.get("remaining", []), failure["reason"])
+            _failure_notification(hass, failure["configuration"], state.get("remaining", []),
+                                  failure["reason"], uncertain=bool(state.get("active")))
             return
         owed = sorted({*state.get("owed", []), *state.get("remaining", [])})
         if active := state.get("active") or state.get("verifying"):
@@ -755,16 +778,22 @@ async def _failed(hass: HomeAssistant, configuration: str, remaining: list[str],
     _LOGGER.error("ESPHome apply: %s failed, not flashed: %s; %s", configuration, remaining or "none", reason)
     _report(hass, configuration, "failed", reason)
     await _set_esphome_status(hass, "failed", configuration=configuration, reason=reason, actionable=True)
-    _failure_notification(hass, configuration, remaining, reason)
+    _failure_notification(hass, configuration, remaining, reason, uncertain=bool(state.get("active")))
 
 
-def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str) -> None:
+def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str,
+                          *, uncertain: bool = False) -> None:
     remaining = [node for node in remaining if node != configuration]
     persistent_notification.async_create(
         hass,
         f"{configuration} update was not verified: {reason}\n\n"
         + (f"Not flashed either: {', '.join(remaining)}\n\n" if remaining else "")
-        + "Fix and merge, or retry with the git_ha_ppens.flash_esphome service.",
+        + ("Home Assistant pull restarts are held while this upload's outcome is unknown. "
+           "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
+           "to retry this node and resume the pending ESPHome batch. "
+           "A later merge alone does not clear this hold."
+           if uncertain else "Fix the failure, then merge the corrected firmware or use "
+           "git_ha_ppens.flash_esphome to retry this node and resume the pending ESPHome batch."),
         title="git-ha-ppens: ESPHome flash failed",
         notification_id=ESPHOME_FAILED_ID,
     )

@@ -61,7 +61,6 @@ from .coordinator import GitHaPpensCoordinator
 from .deploy import (
     ESPHOME_GUARD,
     ESPHOME_NOTIFY,
-    ESPHOME_COMPILER,
     async_init_applied,
     async_plan_pull,
     async_retry_esphome,
@@ -81,12 +80,7 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
 CONFIG_SCHEMA = vol.Schema(
     {DOMAIN: vol.Schema({vol.Optional("esphome_guard"): cv.entity_id,
-                         vol.Optional("esphome_notify"): cv.service,
-                         vol.Optional("esphome_compiler"): vol.Schema({
-                             vol.Required("approval_ref"): vol.Match(r"^refs/heads/[A-Za-z0-9_./-]+$"),
-                             vol.Required("prometheus_url"): cv.url,
-                             vol.Required("query"): cv.string,
-                         })})},
+                         vol.Optional("esphome_notify"): cv.service})},
     extra=vol.ALLOW_EXTRA,
 )
 
@@ -95,7 +89,6 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """An optional binary sensor permits OTA only while explicitly on."""
     hass.data[ESPHOME_GUARD] = config.get(DOMAIN, {}).get("esphome_guard")
     hass.data[ESPHOME_NOTIFY] = config.get(DOMAIN, {}).get("esphome_notify")
-    hass.data[ESPHOME_COMPILER] = config.get(DOMAIN, {}).get("esphome_compiler")
     return True
 
 # LOCAL PATCH (tycstation): node config file names under esphome/, or * for every node.
