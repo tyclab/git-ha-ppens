@@ -221,6 +221,16 @@ async def _restart(hass: HomeAssistant, why: list[str]) -> None:
         if state.get("active"):
             hass.data[RESTART_OWED] = "an ESPHome upload may still be running in the Device Builder"
             _LOGGER.error("Pull apply: restart held: %s", hass.data[RESTART_OWED])
+            persistent_notification.async_create(
+                hass,
+                "Home Assistant has not restarted to apply the pulled changes because "
+                f"the upload of {state['active']} may still be running. "
+                "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
+                "to retry this node and resume the pending ESPHome batch. "
+                "A later merge alone does not clear this hold.",
+                title="git-ha-ppens: Restart held by ESPHome upload",
+                notification_id=REFUSED_ID,
+            )
             return
         await _restart_now(hass, why)
 
@@ -680,7 +690,8 @@ async def async_flash_esphome(hass: HomeAssistant) -> None:
             await _notify_esphome_status(hass)
         if state.get("failure"):
             failure = state["failure"]
-            _failure_notification(hass, failure["configuration"], state.get("remaining", []), failure["reason"])
+            _failure_notification(hass, failure["configuration"], state.get("remaining", []),
+                                  failure["reason"], uncertain=bool(state.get("active")))
             return
         owed = sorted({*state.get("owed", []), *state.get("remaining", [])})
         if active := state.get("active") or state.get("verifying"):
@@ -755,16 +766,22 @@ async def _failed(hass: HomeAssistant, configuration: str, remaining: list[str],
     _LOGGER.error("ESPHome apply: %s failed, not flashed: %s; %s", configuration, remaining or "none", reason)
     _report(hass, configuration, "failed", reason)
     await _set_esphome_status(hass, "failed", configuration=configuration, reason=reason, actionable=True)
-    _failure_notification(hass, configuration, remaining, reason)
+    _failure_notification(hass, configuration, remaining, reason, uncertain=bool(state.get("active")))
 
 
-def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str) -> None:
+def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str,
+                          *, uncertain: bool = False) -> None:
     remaining = [node for node in remaining if node != configuration]
     persistent_notification.async_create(
         hass,
         f"{configuration} update was not verified: {reason}\n\n"
         + (f"Not flashed either: {', '.join(remaining)}\n\n" if remaining else "")
-        + "Fix and merge, or retry with the git_ha_ppens.flash_esphome service.",
+        + ("Home Assistant pull restarts are held while this upload's outcome is unknown. "
+           "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
+           "to retry this node and resume the pending ESPHome batch. "
+           "A later merge alone does not clear this hold."
+           if uncertain else "Fix the failure, then merge the corrected firmware or use "
+           "git_ha_ppens.flash_esphome to retry this node and resume the pending ESPHome batch."),
         title="git-ha-ppens: ESPHome flash failed",
         notification_id=ESPHOME_FAILED_ID,
     )
