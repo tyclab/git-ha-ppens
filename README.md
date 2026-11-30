@@ -55,11 +55,13 @@ The patched code is marked `LOCAL PATCH` in the source.
    and stay connected for ESPHome's default 60-second boot-good interval. Removed entities do not
    count against the new firmware. The first failure stops the batch and persists every unfinished
    node, including work queued by a concurrent pull. A pull that needs a Home Assistant restart
-   waits for the active batch; an uncertain upload blocks that restart because closing the
-   dashboard connection does not cancel the builder's job. Interrupted uploads and boot checks
-   stop at startup. The failure and held-restart notices explain that a later merge cannot
-   clear an uncertain upload. Check the builder and node before using the admin service
-   `git_ha_ppens.flash_esphome` to retry that node and resume the pending batch.
+   waits for the active batch. An upload Home Assistant stopped waiting for (a timeout, a dropped
+   connection, a restart) may still run in the builder, because closing the dashboard connection
+   does not cancel the builder's job; it holds such restarts until the builder's own job status
+   (`esphome/.device-builder.json`) reports that upload completed, failed or was cancelled, read
+   every minute. The held restart then runs by itself; the notices say what is held and how it
+   resumes. Interrupted uploads and boot checks stop at startup. The next firmware merge, or the
+   admin service `git_ha_ppens.flash_esphome`, retries the failed node and resumes the pending batch.
 8. **Stop the file watcher with Home Assistant.** The file watcher stops when Home Assistant stops,
    so a restart no longer logs "Event loop is closed" errors.
 

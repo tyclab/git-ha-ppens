@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -22,7 +23,7 @@ from typing import Any
 from homeassistant.components import persistent_notification
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
@@ -55,6 +56,14 @@ ESPHOME_NOTIFY_TAG = "git-ha-ppens-esphome"
 EVENT_ESPHOME = f"{DOMAIN}_esphome"
 COMPILE_TIMEOUT = 1800  # a first build after an ESPHome bump compiles the framework
 UPLOAD_TIMEOUT = 600
+# The Device Builder keeps its firmware job queue in this file of its config directory, which is
+# HA's esphome/ (as in the ESPHome add-on). An upload HA stopped waiting for keeps running there;
+# its own job status says when it has finished. HA's dashboard link has no job-status read.
+BUILDER_JOBS = ".device-builder.json"
+BUILDER_DONE = ("completed", "failed", "cancelled")
+ESPHOME_SETTLE = f"{DOMAIN}_esphome_settle"
+UPLOAD_SETTLE_POLL = 60
+UPLOAD_HELD = "an ESPHome upload may still be running in the Device Builder"
 ONLINE_TIMEOUT = 300  # the new firmware has to boot and reconnect to HA's API
 ONLINE_POLL = 1
 # ESPHome safe_mode marks the default boot good after one minute. A single
@@ -217,18 +226,17 @@ async def _restart(hass: HomeAssistant, why: list[str]) -> None:
     async with hass.data.setdefault(ESPHOME_LOCK, asyncio.Lock()):
         state = await _esphome_store(hass).async_load() or {}
         if state.get("active"):
-            hass.data[RESTART_OWED] = "an ESPHome upload may still be running in the Device Builder"
-            _LOGGER.error("Pull apply: restart held: %s", hass.data[RESTART_OWED])
+            hass.data[RESTART_OWED] = UPLOAD_HELD
+            _LOGGER.error("Pull apply: restart held: %s", UPLOAD_HELD)
             persistent_notification.async_create(
                 hass,
                 "Home Assistant has not restarted to apply the pulled changes because "
-                f"the upload of {state['active']} may still be running. "
-                "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
-                "to retry this node and resume the pending ESPHome batch. "
-                "A later merge alone does not clear this hold.",
+                f"the upload of {state['active']} may still be running in the Device Builder. "
+                "It restarts by itself once the Device Builder reports that upload finished.",
                 title="git-ha-ppens: Restart held by ESPHome upload",
                 notification_id=REFUSED_ID,
             )
+            _watch_upload(hass)
             return
         await _restart_now(hass, why)
 
@@ -657,7 +665,7 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
         if _node_identity(hass, name) == expected_hash:
             raise _Unchanged
         _check_safe(hass, name)
-        await _save_esphome(hass, active=configuration)
+        await _save_esphome(hass, active=configuration, active_since=datetime.now(UTC).timestamp())
         await _source_identity(hass, name, source)
         # Saving the interrupted-upload marker yields; check the interlock at the write boundary too.
         _check_safe(hass, name)
@@ -667,7 +675,7 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
         async with asyncio.timeout(UPLOAD_TIMEOUT):
             uploaded = await dashboard.api.upload(configuration, "OTA", lines.append)
         if not uploaded:
-            return "upload failed; Device Builder may still be uploading; check it before retrying:\n" + "\n".join(lines)
+            return "upload failed:\n" + "\n".join(lines)
         await _save_esphome(hass, active=None, verifying=configuration)
         if not await _came_back(hass, name, expected, expected_hash):
             return (f"flashed, but {name} did not reconnect to HA with ESPHome {expected} "
@@ -678,10 +686,65 @@ async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) ->
         await _save_esphome(hass, active=None)
         raise
     except Exception as err:  # noqa: BLE001 - timeouts and dashboard errors fail the node
-        state = await _esphome_store(hass).async_load() or {}
-        uncertain = "; Device Builder may still be uploading; check it before retrying" if state.get("active") else ""
-        return f"{type(err).__name__}: {err}{uncertain}"
+        return f"{type(err).__name__}: {err}"
     return None
+
+
+def _builder_upload_status(path: str, configuration: str, since: float | None) -> str | None:
+    """The Device Builder's status of its newest upload of this node since HA marked it."""
+    if since is None:
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            jobs = json.load(handle)["_firmware_jobs"]
+        newest = max(((datetime.fromisoformat(job["created_at"]).timestamp(), job["status"]) for job in jobs
+                      if job.get("job_type") == "upload" and job.get("configuration") == configuration),
+                     default=None)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None  # unreadable or another format: the upload stays uncertain
+    return newest[1] if newest is not None and newest[0] >= since else None
+
+
+async def _settle_upload(hass: HomeAssistant) -> str | None:
+    """Clear the uncertain-upload marker once the Device Builder reports that job finished.
+
+    Returns its final status, "" when no upload was marked, or None while it may still run."""
+    state = await _esphome_store(hass).async_load() or {}
+    if not (configuration := state.get("active")):
+        return ""
+    status = await hass.async_add_executor_job(
+        _builder_upload_status, hass.config.path(ESPHOME_DIR, BUILDER_JOBS), configuration, state.get("active_since"))
+    if status not in BUILDER_DONE:
+        return None
+    await _save_esphome(hass, active=None, active_since=None)
+    _LOGGER.warning("ESPHome apply: the Device Builder reports the upload of %s %s", configuration, status)
+    return status
+
+
+@callback
+def _watch_upload(hass: HomeAssistant) -> None:
+    """Re-read the Device Builder's job status until the uncertain upload has finished,
+    then restore the failure notice without the hold and run the restart it held."""
+    if hass.data.get(ESPHOME_SETTLE):
+        return
+
+    async def check(_now: Any) -> None:
+        hass.data.pop(ESPHOME_SETTLE, None)
+        async with hass.data.setdefault(ESPHOME_LOCK, asyncio.Lock()):
+            state = await _esphome_store(hass).async_load() or {}
+            status = await _settle_upload(hass)
+        if status is None:
+            _watch_upload(hass)
+            return
+        if status and (failure := state.get("failure")):
+            _failure_notification(hass, failure["configuration"], state.get("remaining", []),
+                                  f"{failure['reason']}\n\nThe Device Builder has since reported this upload {status}.")
+        if hass.data.get(RESTART_OWED) == UPLOAD_HELD:
+            hass.data.pop(RESTART_OWED)
+            persistent_notification.async_dismiss(hass, REFUSED_ID)
+            await _restart(hass, ["a pull's restart held while an ESPHome upload was running"])
+
+    hass.data[ESPHOME_SETTLE] = async_call_later(hass, UPLOAD_SETTLE_POLL, check)
 
 
 def _report(hass: HomeAssistant, configuration: str, result: str, reason: str = "") -> None:
@@ -702,8 +765,11 @@ async def async_flash_esphome(hass: HomeAssistant) -> None:
             await _notify_esphome_status(hass)
         if state.get("failure"):
             failure = state["failure"]
+            uncertain = bool(state.get("active")) and await _settle_upload(hass) is None
+            if uncertain:
+                _watch_upload(hass)
             _failure_notification(hass, failure["configuration"], state.get("remaining", []),
-                                  failure["reason"], uncertain=bool(state.get("active")))
+                                  failure["reason"], uncertain=uncertain)
             return
         owed = sorted({*state.get("owed", []), *state.get("remaining", [])})
         if active := state.get("active") or state.get("verifying"):
@@ -777,8 +843,12 @@ async def _failed(hass: HomeAssistant, configuration: str, remaining: list[str],
                                "failure": {"configuration": configuration, "reason": reason}})
     _LOGGER.error("ESPHome apply: %s failed, not flashed: %s; %s", configuration, remaining or "none", reason)
     _report(hass, configuration, "failed", reason)
-    await _set_esphome_status(hass, "failed", configuration=configuration, reason=reason, actionable=True)
-    _failure_notification(hass, configuration, remaining, reason, uncertain=bool(state.get("active")))
+    uncertain = bool(state.get("active")) and await _settle_upload(hass) is None
+    if uncertain:
+        _watch_upload(hass)
+    await _set_esphome_status(hass, "failed", configuration=configuration, actionable=True, reason=reason + (
+        "; Home Assistant restarts wait until the Device Builder reports this upload finished" if uncertain else ""))
+    _failure_notification(hass, configuration, remaining, reason, uncertain=uncertain)
 
 
 def _failure_notification(hass: HomeAssistant, configuration: str, remaining: list[str], reason: str,
@@ -788,10 +858,10 @@ def _failure_notification(hass: HomeAssistant, configuration: str, remaining: li
         hass,
         f"{configuration} update was not verified: {reason}\n\n"
         + (f"Not flashed either: {', '.join(remaining)}\n\n" if remaining else "")
-        + ("Home Assistant pull restarts are held while this upload's outcome is unknown. "
-           "Check the Device Builder and node, then use git_ha_ppens.flash_esphome "
-           "to retry this node and resume the pending ESPHome batch. "
-           "A later merge alone does not clear this hold."
+        + ("The Device Builder may still be uploading this image. Home Assistant restarts that pulls "
+           "need are held until it reports the upload finished; they then run by themselves. Until then "
+           "a later merge does not resume the batch; git_ha_ppens.flash_esphome retries this node and "
+           "resumes the pending ESPHome batch at once."
            if uncertain else "Fix the failure, then merge the corrected firmware or use "
            "git_ha_ppens.flash_esphome to retry this node and resume the pending ESPHome batch."),
         title="git-ha-ppens: ESPHome flash failed",
