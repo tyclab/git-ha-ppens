@@ -433,12 +433,15 @@ def _available(hass: HomeAssistant, entity_id: str) -> bool:
 
 
 class _Deferred(Exception):
-    def __init__(self, entities: list[str], name: str, *, unexpected: bool = False,
+    """A hold. `unexpected` is a fault (one push); `retry` re-checks on the timer without being one."""
+
+    def __init__(self, entities: list[str], name: str, *, unexpected: bool = False, retry: bool = False,
                  reason: str = "", check: Any = None) -> None:
         super().__init__(reason or "waiting for " + ", ".join(entities))
         self.entities = entities
         self.name = name
         self.unexpected = unexpected
+        self.retry = retry
         self.check = check
 
 
@@ -537,7 +540,7 @@ async def _defer(hass: HomeAssistant, deferred: _Deferred) -> None:
     overdue = datetime.now(UTC).timestamp() - since >= ONLINE_TIMEOUT
     await _set_esphome_status(hass, "waiting", reason=reason,
                               actionable=deferred.unexpected or (busy and overdue))
-    if (busy or deferred.unexpected) and hass.data.get(ESPHOME_WAIT) is listener:
+    if (busy or deferred.unexpected or deferred.retry) and hass.data.get(ESPHOME_WAIT) is listener:
         handle = asyncio.get_running_loop().call_later(
             ONLINE_TIMEOUT if overdue else max(0, ONLINE_TIMEOUT - (datetime.now(UTC).timestamp() - since)), changed, None)
 
@@ -619,22 +622,36 @@ def _fresh_readings(hass: HomeAssistant, name: str) -> bool:
     )
 
 
+async def _firmware_tree(git: Any) -> str:
+    """The tree of the committed firmware inputs, esphome/ at HEAD; "" when it cannot be read."""
+    tree = await git._run_git("rev-parse", "--verify", "--quiet", "HEAD:esphome", check=False)
+    return tree if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree or "") else ""
+
+
 async def _source_identity(hass: HomeAssistant, name: str, expected: str | None = None) -> str:
-    """Keep the local firmware inputs unchanged between compile and upload."""
+    """Keep the local firmware inputs unchanged between compile and upload.
+
+    The inputs are the tree of esphome/ at HEAD: a merge that leaves esphome/ alone moves HEAD but
+    holds nothing. A merge that changes esphome/ during the compile holds the node without a push;
+    its own pull queues the node again and the timer retries. Uncommitted or unreadable inputs are
+    a fault."""
+    retry = False
     try:
         git = hass.data[ESPHOME_GIT]
-        source = await git.get_head_sha()
-        if not source or (expected is not None and source != expected):
-            reason = "firmware source changed during compilation or is unavailable"
+        source = await _firmware_tree(git)
+        if not source:
+            reason = "firmware inputs are unavailable"
+        elif expected is not None and source != expected:
+            reason, retry = "firmware inputs changed during compilation", True
         elif await git._run_git("status", "--porcelain", "--untracked-files=all", "--", "esphome"):
             reason = "firmware inputs have uncommitted changes"
-        elif source != await git.get_head_sha():
-            reason = "firmware source changed while checking compilation inputs"
+        elif source != await _firmware_tree(git):
+            reason, retry = "firmware inputs changed while checking compilation inputs", True
         else:
             return source
     except Exception as err:  # noqa: BLE001 - unreadable inputs must not reach upload
         reason = f"firmware source unavailable ({type(err).__name__})"
-    raise _Deferred([], name, unexpected=True, reason=reason)
+    raise _Deferred([], name, unexpected=not retry, retry=retry, reason=reason)
 
 
 async def _flash(hass: HomeAssistant, dashboard: Any, device: dict[str, Any]) -> str | None:

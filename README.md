@@ -95,9 +95,12 @@ A legacy node without that sensor is never skipped: its first upload must bring 
 and its value must match before another node proceeds. An existing but stale or unreadable
 fingerprint holds the queue.
 
-Each node must compile successfully in the Device Builder before upload. Local firmware
-inputs must be committed and the source must remain unchanged during compilation; an
-unreadable or changed source holds the queue and retries through the existing timer.
+Each node must compile successfully in the Device Builder before upload. Its local firmware
+inputs are the tree of `esphome/` at HEAD, which must be committed and stay unchanged from
+compilation to upload. A merge that leaves `esphome/` alone holds nothing. A merge that changes
+it during compilation holds that node without a push: the merge's own pull queues the node
+again, and the existing timer retries. Uncommitted or unreadable inputs hold the queue as a
+fault and retry through the same timer.
 The running image is verified against the Builder's compiled artifact, independently
 of the toolchain used by the configuration repository's CI.
 
