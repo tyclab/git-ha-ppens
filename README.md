@@ -27,9 +27,12 @@ The patched code is marked `LOCAL PATCH` in the source.
    the pull is blocked and rolled back instead of going ahead unchecked. The reason shows in the
    "Pull blocked" notification.
 2. **Apply a pull from its diff.** Each changed file, and each changed top-level key of
-   `configuration.yaml` and `packages/`, is mapped to a reload, a restart or nothing. A new or
-   changed item with a start trigger, or a changed helper `initial`, restarts, since a reload never
-   applies those; a path the mapping does not know restarts. A reload that fails, logs an error or
+   `configuration.yaml` and `packages/`, is mapped to a reload, a restart or nothing. A reload never
+   fires a start trigger, so these restart: a new or changed template item with one; an automation
+   with one that is new, whose start trigger is new or changed, or that has no other trigger. Any
+   other changed automation with a start trigger is reloaded: it ran its start when Home Assistant
+   last started. A changed helper `initial` restarts too, and so does a path the mapping does not
+   know. A reload that fails, logs an error or
    leaves a changed helper unapplied falls back to a restart. Changed YAML dashboards are refreshed,
    so open browser tabs see the new version. The `git_ha_ppens_pull` event carries `changed_files`
    and the applied plan (`apply`), for the automatic and the manual pull alike.
