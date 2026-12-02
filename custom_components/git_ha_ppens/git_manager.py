@@ -300,6 +300,17 @@ class GitManager:
         await self._run_git("reset", "--hard", ref)
         _LOGGER.info("Rolled back working tree to %s", ref[:8])
 
+    # LOCAL PATCH (tycstation): the Marketplace booking before a restart (deploy.py)
+    # leaves box-side work alone and puts a directory an install changed back.
+    async def is_path_clean(self, path: str) -> bool:
+        """Whether a path has no uncommitted change and no untracked file."""
+        return not await self._run_git("status", "--porcelain", "--", path)
+
+    async def restore_path(self, path: str) -> None:
+        """Put a path back as HEAD has it: tracked files restored, untracked ones removed."""
+        await self._run_git("checkout", "HEAD", "--", path)
+        await self._run_git("clean", "-fdq", "--", path)
+
     async def _merge_in_progress(self) -> bool:
         """Return True while an unresolved merge is in progress."""
         result = await self._run_git(

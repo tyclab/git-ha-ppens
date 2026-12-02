@@ -67,6 +67,14 @@ The patched code is marked `LOCAL PATCH` in the source.
    admin service `git_ha_ppens.flash_esphome`, retries the failed node and resumes the pending batch.
 8. **Stop the file watcher with Home Assistant.** The file watcher stops when Home Assistant stops,
    so a restart no longer logs "Event loop is closed" errors.
+9. **Book in the Marketplace what git installed.** Home Assistant's Marketplace books an installed
+   version only when it installs it itself and never reads `manifest.json`, so a custom integration
+   that a pull updated stays listed as an update. Before a restart that a pull needs, each
+   Marketplace update whose offered version is the one git already carries (the repository from the
+   manifest's `issue_tracker` or `documentation`, a leading `v` ignored) is installed through the
+   Marketplace, which writes the same files. A directory with uncommitted work is left alone, and
+   one the install changed, such as a locally patched integration, is put back from git. All of it
+   has five minutes; a refused or hanging install is logged and never holds the restart.
 
 The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, `custom_sentences/`,
 `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never reads (such as
