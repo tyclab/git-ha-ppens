@@ -16,7 +16,12 @@ from typing import Any
 import yaml
 
 # A reload never fires `homeassistant: start` (HA's trigger arms only before
-# EVENT_HOMEASSISTANT_STARTED), so a new or changed item with one restarts.
+# EVENT_HOMEASSISTANT_STARTED). A template item with one restarts when it is new
+# or changed: reloaded, a trigger-based entity keeps its old value until its
+# next trigger. An automation restarts when its start run is still owed: it is new,
+# its start trigger is new or changed, or it runs at no other time. Any other
+# changed automation ran its start when Home Assistant last started, and a
+# reload arms its other triggers with the new rule.
 START_TRIGGER_RESTARTS = True
 _START_EVENTS = ("homeassistant_start", "homeassistant_started")
 # A restart applies these to an existing helper; a reload keeps its value.
@@ -175,28 +180,34 @@ def needs_content(path: str) -> bool:
     )
 
 
+def _triggers(item: dict[str, Any]) -> list[Any]:
+    triggers = item.get("triggers", item.get("trigger", []))
+    return triggers if isinstance(triggers, list) else [triggers]
+
+
+def _start_trigger(trig: Any) -> bool | None:
+    """Whether a trigger is a HA start trigger; None when this diff cannot judge it (!input)."""
+    if isinstance(trig, Tagged):
+        return None
+    if not isinstance(trig, dict):
+        return False
+    kind = trig.get("trigger", trig.get("platform"))
+    events = trig.get("event_type")
+    events = events if isinstance(events, list) else [events]
+    if any(isinstance(v, Tagged) for v in (kind, trig.get("event"), *events)):
+        return None
+    if kind == "homeassistant" and trig.get("event") == "start":
+        return True
+    return kind == "event" and any(e in _START_EVENTS for e in events)
+
+
 def _starts(item: Any) -> bool:
     """A HA start trigger, or triggers this diff cannot judge (blueprint, !input)."""
     if not isinstance(item, dict):
         return False
     if "use_blueprint" in item:
         return True
-    triggers = item.get("triggers", item.get("trigger", []))
-    for trig in triggers if isinstance(triggers, list) else [triggers]:
-        if isinstance(trig, Tagged):
-            return True
-        if not isinstance(trig, dict):
-            continue
-        kind = trig.get("trigger", trig.get("platform"))
-        events = trig.get("event_type")
-        events = events if isinstance(events, list) else [events]
-        if any(isinstance(v, Tagged) for v in (kind, trig.get("event"), *events)):
-            return True
-        if kind == "homeassistant" and trig.get("event") == "start":
-            return True
-        if kind == "event" and any(e in _START_EVENTS for e in events):
-            return True
-    return False
+    return any(_start_trigger(trig) is not False for trig in _triggers(item))
 
 
 def _new_starting_item(old: Any, new: Any) -> bool:
@@ -204,6 +215,38 @@ def _new_starting_item(old: Any, new: Any) -> bool:
     news = new if isinstance(new, list) else [new]
     return START_TRIGGER_RESTARTS and any(
         _starts(item) for item in news if item not in olds
+    )
+
+
+def _owes_start_run(item: dict[str, Any], before: Any) -> bool:
+    """A changed automation with a start trigger whose start run a reload would skip."""
+    if not isinstance(before, dict) or "use_blueprint" in item or "use_blueprint" in before:
+        return True
+    kinds = [_start_trigger(trig) for trig in _triggers(item)]
+    if None in kinds or all(kinds):  # not judged here, or it runs at no other time
+        return True
+
+    def starts(entry: dict[str, Any]) -> list[Any]:
+        return [trig for trig in _triggers(entry) if _start_trigger(trig) is not False]
+
+    return starts(item) != starts(before)
+
+
+def _automation_owes_start_run(old: Any, new: Any) -> bool:
+    """A new automation with a start trigger, or a changed one (same `id`) that owes its start run."""
+    if not START_TRIGGER_RESTARTS:
+        return False
+    olds = old if isinstance(old, list) else [old]
+    news = new if isinstance(new, list) else [new]
+    known = {
+        item["id"]: item
+        for item in olds
+        if isinstance(item, dict) and isinstance(item.get("id"), (str, int))
+    }
+    return any(
+        _owes_start_run(item, known.get(item.get("id")) if isinstance(item.get("id"), (str, int)) else None)
+        for item in news
+        if item not in olds and _starts(item)
     )
 
 
@@ -260,8 +303,11 @@ def _helper_items(data: dict[str, Any]) -> dict[str, Any]:
 
 def _diff_key(plan: Plan, path: str, key: str, old: Any, new: Any) -> None:
     if key in KEY_RELOADS:
-        if key in ("automation", "template") and _new_starting_item(old, new):
-            plan.add(path, f"{key} item with a start trigger", None)
+        if key == "template" and _new_starting_item(old, new):
+            plan.add(path, "template item with a start trigger", None)
+            return
+        if key == "automation" and _automation_owes_start_run(old, new):
+            plan.add(path, "automation that owes its start run", None)
             return
         plan.add(path, key, KEY_RELOADS[key])
         return
