@@ -18,6 +18,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from homeassistant.components import persistent_notification
@@ -69,6 +70,13 @@ ONLINE_POLL = 1
 # ESPHome safe_mode marks the default boot good after one minute. A single
 # reconnect does not prove that the application survived that startup interval.
 BOOT_STABLE_SECONDS = 60
+# Home Assistant's Marketplace (built in since 2026.11) books an installed version only when it
+# installs it itself and never reads manifest.json: an integration git updated stays listed as
+# an update. Before a restart it installs what git already carries, which writes the same files.
+MARKETPLACE = "marketplace"
+MARKETPLACE_TIMEOUT = 300  # all its downloads together; the restart does not wait longer
+_RELEASE_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/tag/")
+_REPOSITORY = re.compile(r"https://github\.com/([^/]+/[^/?#]+)")
 # Template, platform, rest and intent_script reloads report bad config only here.
 WATCHED_LOGGERS = (
     "homeassistant.config",
@@ -241,7 +249,66 @@ async def _restart(hass: HomeAssistant, why: list[str]) -> None:
         await _restart_now(hass, why)
 
 
+def _git_installed(components: str) -> dict[str, tuple[str, str]]:
+    """Directory and version of each custom integration, by the GitHub repository (lower case)
+    its manifest names in issue_tracker or documentation."""
+    installed: dict[str, tuple[str, str]] = {}
+    for manifest in sorted(Path(components).glob("*/manifest.json")):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("version"), str):
+            continue
+        for key in ("issue_tracker", "documentation"):
+            if match := _REPOSITORY.match(str(data.get(key) or "")):
+                installed.setdefault(match[1].lower(), (manifest.parent.name, data["version"]))
+                break
+    return installed
+
+
+async def _book_marketplace(hass: HomeAssistant) -> None:
+    """Install through the Marketplace each integration it offers in the version git carries, so
+    its record follows git. A directory with box-side work is left alone, and one the install
+    changed (a local patch) is put back from git. Never stops the restart."""
+    git = hass.data.get(ESPHOME_GIT)
+    if git is None or not hass.services.has_service("update", "install"):
+        return
+    offered: dict[str, tuple[str, str]] = {}
+    for entry in er.async_get(hass).entities.values():
+        if entry.domain != "update" or entry.platform != MARKETPLACE:
+            continue
+        if (state := hass.states.get(entry.entity_id)) is None or state.state != "on":
+            continue
+        if match := _RELEASE_URL.match(str(state.attributes.get("release_url") or "")):
+            offered[entry.entity_id] = (match[1].lower(), str(state.attributes.get("latest_version") or ""))
+    if not offered:
+        return
+    try:
+        installed = await hass.async_add_executor_job(_git_installed, hass.config.path("custom_components"))
+        async with asyncio.timeout(MARKETPLACE_TIMEOUT):
+            for entity_id, (repository, version) in offered.items():
+                directory, carried = installed.get(repository, ("", ""))
+                if not directory or carried.removeprefix("v") != version.removeprefix("v"):
+                    continue
+                path = f"custom_components/{directory}"
+                if not await git.is_path_clean(path):
+                    continue
+                try:
+                    await hass.services.async_call("update", "install", {"entity_id": entity_id}, blocking=True)
+                    _LOGGER.info("Pull apply: the Marketplace booked %s %s, which git installed", directory, version)
+                except Exception as err:  # noqa: BLE001 - the next restart books it
+                    _LOGGER.warning("Pull apply: the Marketplace did not book %s %s: %s", directory, version, err)
+                finally:
+                    if not await git.is_path_clean(path):
+                        await git.restore_path(path)
+                        _LOGGER.warning("Pull apply: %s put back from git after the Marketplace's install", path)
+    except Exception as err:  # noqa: BLE001 - a timeout included
+        _LOGGER.warning("Pull apply: booking in the Marketplace stopped: %s: %s", type(err).__name__, err)
+
+
 async def _restart_now(hass: HomeAssistant, why: list[str]) -> None:
+    await _book_marketplace(hass)
     _LOGGER.warning("Pull apply: restarting Home Assistant (%s)", "; ".join(why))
     try:
         await hass.services.async_call("homeassistant", "restart", blocking=True)
