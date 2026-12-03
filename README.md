@@ -14,12 +14,10 @@ Upstream's README for the base version describes the features, setup and options
 
 ## Base version
 
-The branch `tyc` (the default branch) is upstream release **v0.7.0** plus the patches below, one
-commit per patch. `main` and the older tags are upstream's history and are not released from here.
-Upstream's later releases (1.x) add features of their own; this fork has not been moved onto them,
-and installing one of them over this fork removes the patches.
+The branch `tyc` (the default branch) is upstream release **v0.7.0** with the deployment behaviour below. `main` and the older tags are upstream's history and are not released from here.
+Installing an upstream release replaces the fork’s deployment patches.
 
-## What the patches add
+## Deployment behaviour
 
 The patched code is marked `LOCAL PATCH` in the source.
 
@@ -37,8 +35,7 @@ The patched code is marked `LOCAL PATCH` in the source.
    so open browser tabs see the new version. The `git_ha_ppens_pull` event carries `changed_files`
    and the applied plan (`apply`), for the automatic and the manual pull alike.
 3. **Abort and alert on conflict.** A conflicted pull is aborted and the working tree stays on its
-   last commit; a push rejected because the remote moved stops. Upstream instead left conflict
-   markers on disk, or merged unrelated histories and force-pushed. Either case raises a
+   last commit; a push rejected because the remote moved stops. Either conflict raises a
    "Sync blocked" notification and an error event.
 4. **Refuse to commit secret-shaped paths.** Before any commit the integration makes (auto-commit,
    the commit and sync services, the backup commit before a pull), staged paths such as
@@ -66,7 +63,7 @@ The patched code is marked `LOCAL PATCH` in the source.
    resumes. Interrupted uploads and boot checks stop at startup. The next firmware merge, or the
    admin service `git_ha_ppens.flash_esphome`, retries the failed node and resumes the pending batch.
 8. **Stop the file watcher with Home Assistant.** The file watcher stops when Home Assistant stops,
-   so a restart no longer logs "Event loop is closed" errors.
+   before its event loop closes.
 9. **Book in the Marketplace what git installed.** Home Assistant's Marketplace books an installed
    version only when it installs it itself and never reads `manifest.json`, so a custom integration
    that a pull updated stays listed as an update. Before a restart that a pull needs, the
@@ -75,8 +72,7 @@ The patched code is marked `LOCAL PATCH` in the source.
    is set to that version and saved. Nothing is downloaded and no file is touched. The record is
    the Marketplace's own state inside Home Assistant (read in 2026.11.3 and 2026.12.0), which has
    no call for this; if it is not as expected, nothing is booked, a warning is logged and the
-   restart goes on. Until v0.7.0.13 the step installed through the Marketplace and put the
-   directory back from git, which could lose a local patch.
+   restart goes on.
 
 The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, `custom_sentences/`,
 `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never reads (such as
@@ -120,7 +116,7 @@ of the toolchain used by the configuration repository's CI.
 ## Versions and tags
 
 Releases are tagged `v<upstream base>.<n>`: the upstream version the fork is built on, plus a
-fourth number counted up for each release of the fork. The first is `v0.7.0.1`. The `version` in
+fourth number counted up for each release of the fork. The `version` in
 `custom_components/git_ha_ppens/manifest.json` matches the tag without the `v`.
 
 A release is a GitHub release of a tag on `tyc`, with no attached file: an installer copies
@@ -143,4 +139,4 @@ For a manual install, copy `custom_components/git_ha_ppens` from a release tag i
 
 ## License
 
-MIT, as upstream. `LICENSE` is upstream's file, unchanged.
+MIT. See [LICENSE](LICENSE).
