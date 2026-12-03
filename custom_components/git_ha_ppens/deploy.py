@@ -74,8 +74,6 @@ BOOT_STABLE_SECONDS = 60
 # installs it itself and never reads manifest.json: an integration git updated stays listed as
 # an update. Before a restart it installs what git already carries, which writes the same files.
 MARKETPLACE = "marketplace"
-MARKETPLACE_TIMEOUT = 300  # all its downloads together; the restart does not wait longer
-_RELEASE_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/tag/")
 _REPOSITORY = re.compile(r"https://github\.com/([^/]+/[^/?#]+)")
 # Template, platform, rest and intent_script reloads report bad config only here.
 WATCHED_LOGGERS = (
@@ -249,62 +247,61 @@ async def _restart(hass: HomeAssistant, why: list[str]) -> None:
         await _restart_now(hass, why)
 
 
-def _git_installed(components: str) -> dict[str, tuple[str, str]]:
-    """Directory and version of each custom integration, by the GitHub repository (lower case)
-    its manifest names in issue_tracker or documentation."""
-    installed: dict[str, tuple[str, str]] = {}
-    for manifest in sorted(Path(components).glob("*/manifest.json")):
-        try:
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("version"), str):
-            continue
-        for key in ("issue_tracker", "documentation"):
-            if match := _REPOSITORY.match(str(data.get(key) or "")):
-                installed.setdefault(match[1].lower(), (manifest.parent.name, data["version"]))
-                break
-    return installed
+def _git_carries(directory: str) -> tuple[set[str], str] | None:
+    """The GitHub repositories (lower case) the integration in a directory names in issue_tracker
+    or documentation, and its version; None without a manifest that carries a version."""
+    try:
+        data = json.loads(Path(directory, "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("version"), str):
+        return None
+    named = {
+        match[1].lower()
+        for key in ("issue_tracker", "documentation")
+        if (match := _REPOSITORY.match(str(data.get(key) or "")))
+    }
+    return named, data["version"]
 
 
 async def _book_marketplace(hass: HomeAssistant) -> None:
-    """Install through the Marketplace each integration it offers in the version git carries, so
-    its record follows git. A directory with box-side work is left alone, and one the install
-    changed (a local patch) is put back from git. Never stops the restart."""
-    git = hass.data.get(ESPHOME_GIT)
-    if git is None or not hass.services.has_service("update", "install"):
-        return
-    offered: dict[str, tuple[str, str]] = {}
-    for entry in er.async_get(hass).entities.values():
-        if entry.domain != "update" or entry.platform != MARKETPLACE:
-            continue
-        if (state := hass.states.get(entry.entity_id)) is None or state.state != "on":
-            continue
-        if match := _RELEASE_URL.match(str(state.attributes.get("release_url") or "")):
-            offered[entry.entity_id] = (match[1].lower(), str(state.attributes.get("latest_version") or ""))
-    if not offered:
-        return
+    """Write into the Marketplace's record the version git installed, for each integration it
+    still offers in exactly that version. Nothing is downloaded and no file is touched: git
+    already put the files there. Until v0.7.0.13 this went through update.install, which
+    replaced the directory first: a commit by the file watcher in between, a file a second
+    writer added, a timeout during the extraction or a release published meanwhile could lose
+    a patch or book another version (review of 2026-12-02).
+
+    The record is the Marketplace's own state (homeassistant/components/marketplace, read in
+    2026.11.3 and 2026.12.0): it offers no call that books without installing. Whatever is
+    not as expected there books nothing and is logged. Never stops the restart."""
     try:
-        installed = await hass.async_add_executor_job(_git_installed, hass.config.path("custom_components"))
-        async with asyncio.timeout(MARKETPLACE_TIMEOUT):
-            for entity_id, (repository, version) in offered.items():
-                directory, carried = installed.get(repository, ("", ""))
-                if not directory or carried.removeprefix("v") != version.removeprefix("v"):
+        for entry in hass.config_entries.async_entries(MARKETPLACE):
+            if (manager := getattr(entry, "runtime_data", None)) is None:
+                continue
+            booked: list[str] = []
+            for repository in manager.repositories.list_installed:
+                data = repository.data
+                offered = repository.display_available_version
+                # No domain: not an integration. No installed version: it follows a branch.
+                if not data.domain or not data.installed_version or not repository.pending_update:
                     continue
-                path = f"custom_components/{directory}"
-                if not await git.is_path_clean(path):
+                carried = await hass.async_add_executor_job(
+                    _git_carries, hass.config.path("custom_components", data.domain)
+                )
+                if (
+                    carried is None
+                    or data.full_name.lower() not in carried[0]
+                    or carried[1].removeprefix("v") != offered.removeprefix("v")
+                ):
                     continue
-                try:
-                    await hass.services.async_call("update", "install", {"entity_id": entity_id}, blocking=True)
-                    _LOGGER.info("Pull apply: the Marketplace booked %s %s, which git installed", directory, version)
-                except Exception as err:  # noqa: BLE001 - the next restart books it
-                    _LOGGER.warning("Pull apply: the Marketplace did not book %s %s: %s", directory, version, err)
-                finally:
-                    if not await git.is_path_clean(path):
-                        await git.restore_path(path)
-                        _LOGGER.warning("Pull apply: %s put back from git after the Marketplace's install", path)
-    except Exception as err:  # noqa: BLE001 - a timeout included
-        _LOGGER.warning("Pull apply: booking in the Marketplace stopped: %s: %s", type(err).__name__, err)
+                data.installed_version = offered
+                booked.append(f"{data.domain} {offered}")
+            if booked:
+                await manager.data.async_write()
+                _LOGGER.info("Pull apply: the Marketplace's record now carries what git installed: %s", ", ".join(booked))
+    except Exception as err:  # noqa: BLE001 - the Marketplace's internals; the badge stays, the restart goes on
+        _LOGGER.warning("Pull apply: the Marketplace's record was not written: %s: %s", type(err).__name__, err)
 
 
 async def _restart_now(hass: HomeAssistant, why: list[str]) -> None:

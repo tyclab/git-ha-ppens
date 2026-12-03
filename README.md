@@ -69,12 +69,14 @@ The patched code is marked `LOCAL PATCH` in the source.
    so a restart no longer logs "Event loop is closed" errors.
 9. **Book in the Marketplace what git installed.** Home Assistant's Marketplace books an installed
    version only when it installs it itself and never reads `manifest.json`, so a custom integration
-   that a pull updated stays listed as an update. Before a restart that a pull needs, each
-   Marketplace update whose offered version is the one git already carries (the repository from the
-   manifest's `issue_tracker` or `documentation`, a leading `v` ignored) is installed through the
-   Marketplace, which writes the same files. A directory with uncommitted work is left alone, and
-   one the install changed, such as a locally patched integration, is put back from git. All of it
-   has five minutes; a refused or hanging install is logged and never holds the restart.
+   that a pull updated stays listed as an update. Before a restart that a pull needs, the
+   Marketplace's record of each integration it still offers in the version git already carries
+   (same repository by the manifest's `issue_tracker` or `documentation`, a leading `v` ignored)
+   is set to that version and saved. Nothing is downloaded and no file is touched. The record is
+   the Marketplace's own state inside Home Assistant (read in 2026.11.3 and 2026.12.0), which has
+   no call for this; if it is not as expected, nothing is booked, a warning is logged and the
+   restart goes on. Until v0.7.0.13 the step installed through the Marketplace and put the
+   directory back from git, which could lose a local patch.
 
 The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, `custom_sentences/`,
 `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never reads (such as
