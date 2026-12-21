@@ -23,6 +23,7 @@ from typing import Any
 
 from homeassistant.components import persistent_notification
 from homeassistant.core import CoreState, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -41,6 +42,10 @@ APPLIED = f"{DOMAIN}_applied_head"
 # holds pulled changes too, so every plan restarts until HA has (boot clears it).
 RESTART_OWED = f"{DOMAIN}_restart_owed"
 REFUSED_ID = f"{DOMAIN}_restart_refused"
+RELOAD_REFUSED_ID = f"{DOMAIN}_reload_refused"
+# Reloads that validate their files whole and keep the last good state in memory
+# on HomeAssistantError; restarting Core would fail their setup at boot instead.
+KEEP_ON_REFUSED_RELOAD = frozenset({("tyc_lightdesk", "reload")})
 RELOAD_TIMEOUT = 300
 # ESPHome nodes a pull changed and that are not flashed yet; a restart resumes them.
 ESPHOME_STORE = f"{DOMAIN}.esphome_owed"
@@ -171,10 +176,11 @@ def _unreachable_helper(hass: HomeAssistant, plan: Plan) -> str | None:
     return None
 
 
-async def _reload(hass: HomeAssistant, plan: Plan) -> str | None:
-    """Run reloads in order; return why the first one failed, or None."""
+async def _reload(hass: HomeAssistant, plan: Plan) -> tuple[str | None, list[str]]:
+    """Run reloads in order; return (restart failure, non-restarting reload refusals)."""
+    refused: list[str] = []
     if unreachable := _unreachable_helper(hass, plan):
-        return unreachable
+        return unreachable, refused
     entities = _helper_entities(hass, plan.helpers)
     before = {
         entity_id: state.state
@@ -191,10 +197,18 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> str | None:
             try:
                 async with asyncio.timeout(RELOAD_TIMEOUT):
                     await hass.services.async_call(domain, service, blocking=True)
+            except HomeAssistantError as err:
+                msg = f"{domain}.{service} raised {type(err).__name__}: {err}"
+                if (domain, service) in KEEP_ON_REFUSED_RELOAD and not isinstance(err, ServiceNotFound):
+                    refused.append(msg)
+                    continue
+                return msg, refused
             except Exception as err:  # noqa: BLE001 - any failure, timeout included, restarts
-                return f"{domain}.{service} raised {type(err).__name__}: {err}"
+                return f"{domain}.{service} raised {type(err).__name__}: {err}", refused
+            if (domain, service) in KEEP_ON_REFUSED_RELOAD:
+                persistent_notification.async_dismiss(hass, RELOAD_REFUSED_ID)
             if errors.messages:
-                return f"{domain}.{service} logged: {errors.messages[0]}"
+                return f"{domain}.{service} logged: {errors.messages[0]}", refused
         if plan.dashboards:
             # This is the same force-load used by Lovelace's Refresh action. It
             # replaces the server cache before emitting lovelace_updated, which
@@ -207,7 +221,7 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> str | None:
             from homeassistant.components.lovelace.dashboard import LovelaceYAML  # noqa: PLC0415
 
             if (data := hass.data.get(LOVELACE_DATA)) is None:
-                return "YAML dashboard refresh: lovelace is not loaded"
+                return "YAML dashboard refresh: lovelace is not loaded", refused
             dashboards = [d for d in data.dashboards.values() if isinstance(d, LovelaceYAML)]
             changed = {hass.config.path(path) for path in plan.dashboards}
             includes = bool(changed - {d.path for d in dashboards})
@@ -217,10 +231,10 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> str | None:
                         if includes or dashboard.path in changed:
                             await dashboard.async_load(force=True)
             except Exception as err:  # noqa: BLE001 - same fallback as service reloads
-                return f"YAML dashboard refresh raised {type(err).__name__}: {err}"
+                return f"YAML dashboard refresh raised {type(err).__name__}: {err}", refused
             if errors.messages:
-                return f"YAML dashboard refresh logged: {errors.messages[0]}"
-        return _outside_new_config(hass, before)
+                return f"YAML dashboard refresh logged: {errors.messages[0]}", refused
+        return _outside_new_config(hass, before), refused
     finally:
         for watched in loggers:
             watched.removeHandler(errors)
@@ -337,14 +351,33 @@ async def _apply(hass: HomeAssistant, plan: Plan) -> str:
         if hass.state is not CoreState.running:
             return "skipped"
         why = plan.reasons
+        refused: list[str] = []
         if plan.restart:
             failure: str | None = "restart planned"
         elif owed := hass.data.get(RESTART_OWED):  # a plan made before the refusal
             failure = f"a restart is still owed ({owed})"
         elif missing := [a for a in plan.ordered_reloads() if not hass.services.has_service(*a)]:
             failure = f"{missing[0][0]}.{missing[0][1]} is not loaded"
+        elif plan.reloads or plan.dashboards:
+            failure, refused = await _reload(hass, plan)
         else:
-            failure = await _reload(hass, plan) if plan.reloads or plan.dashboards else None
+            failure = None
+        if failure is None and refused:
+            _LOGGER.error(
+                "Pull apply: reload refused, last good state stays (%s)",
+                "; ".join([*why, *refused]),
+            )
+            persistent_notification.async_create(
+                hass,
+                "Home Assistant kept its last good in-memory tables instead of restarting "
+                "because a reload refused the pulled files; fix them and pull again.\n\n"
+                + "\n".join(refused)
+                + "\n\n"
+                + "\n".join(f"- {reason}" for reason in why),
+                title="git-ha-ppens: Reload refused",
+                notification_id=RELOAD_REFUSED_ID,
+            )
+            return "refused"
         if failure is None:
             if plan.head:
                 hass.data[APPLIED] = plan.head
@@ -352,7 +385,7 @@ async def _apply(hass: HomeAssistant, plan: Plan) -> str:
             _LOGGER.info("Pull apply: %s (%s)", outcome, "; ".join(why) or "no change")
             return outcome
         if not plan.restart:
-            why = [*why, failure]
+            why = [*why, *refused, failure]
         await _restart(hass, why)
         return "restart"
 

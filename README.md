@@ -31,7 +31,10 @@ The patched code is marked `LOCAL PATCH` in the source.
    other changed automation with a start trigger is reloaded: it ran its start when Home Assistant
    last started. A changed helper `initial` restarts too, and so does a path the mapping does not
    know. A reload that fails, logs an error or
-   leaves a changed helper unapplied falls back to a restart. Changed YAML dashboards are refreshed,
+   leaves a changed helper unapplied falls back to a restart, except `tyc_lightdesk.reload` when
+   the integration is loaded and refuses broken tables with `HomeAssistantError` (the last good
+   tables stay in memory and a "Reload refused" notification is raised instead of restarting into a
+   failed setup). Changed YAML dashboards are refreshed,
    so open browser tabs see the new version. The `git_ha_ppens_pull` event carries `changed_files`
    and the applied plan (`apply`), for the automatic and the manual pull alike.
 3. **Abort and alert on conflict.** A conflicted pull is aborted and the working tree stays on its
@@ -75,9 +78,9 @@ The patched code is marked `LOCAL PATCH` in the source.
    restart goes on.
 
 The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, `custom_sentences/`,
-`dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never reads (such as
-`Makefile`, `tests/` or CI configuration). In a repository laid out differently, more pulls end in a
-restart.
+`lightdesk/`, `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never
+reads (such as `Makefile`, `tests/` or CI configuration). In a repository laid out differently, more
+pulls end in a restart.
 
 An optional YAML setting defers ESPHome work until a binary sensor is explicitly on:
 
