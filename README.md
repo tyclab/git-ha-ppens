@@ -30,13 +30,15 @@ The patched code is marked `LOCAL PATCH` in the source.
    with one that is new, whose start trigger is new or changed, or that has no other trigger. Any
    other changed automation with a start trigger is reloaded: it ran its start when Home Assistant
    last started. A changed helper `initial` restarts too, and so does a path the mapping does not
-   know. A reload that fails, logs an error or
-   leaves a changed helper unapplied falls back to a restart, except `tyc_lightdesk.reload` when
-   the integration is loaded and refuses broken tables with `HomeAssistantError` (the last good
-   tables stay in memory and a "Reload refused" notification is raised instead of restarting into a
-   failed setup). Changed YAML dashboards are refreshed,
-   so open browser tabs see the new version. The `git_ha_ppens_pull` event carries `changed_files`
-   and the applied plan (`apply`), for the automatic and the manual pull alike.
+   know. A reload that fails, logs an error or leaves a changed helper unapplied falls back to a
+   restart. The exception is `tyc_lightdesk.reload` refusing broken `lightdesk/` tables with
+   `HomeAssistantError`: a restart would fail the integration's setup, so its last good tables stay
+   in memory, the reloads after it (scripts, automations), the dashboard refresh and the helper
+   check do not run, and a "Reload refused" notification names them. The applied commit stays where
+   it was, and every later pull runs them again with its own until an apply succeeds or Home
+   Assistant restarts. Changed YAML dashboards are refreshed, so open browser tabs see the new
+   version. The `git_ha_ppens_pull` event carries `changed_files` and the applied plan (`apply`),
+   for the automatic and the manual pull alike.
 3. **Abort and alert on conflict.** A conflicted pull is aborted and the working tree stays on its
    last commit; a push rejected because the remote moved stops. Either conflict raises a
    "Sync blocked" notification and an error event.
