@@ -201,7 +201,7 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> tuple[str | None, list[str
                 msg = f"{domain}.{service} raised {type(err).__name__}: {err}"
                 if (domain, service) in KEEP_ON_REFUSED_RELOAD and not isinstance(err, ServiceNotFound):
                     refused.append(msg)
-                    continue
+                    break
                 return msg, refused
             except Exception as err:  # noqa: BLE001 - any failure, timeout included, restarts
                 return f"{domain}.{service} raised {type(err).__name__}: {err}", refused
@@ -337,7 +337,7 @@ async def _restart_now(hass: HomeAssistant, why: list[str]) -> None:
 
 
 async def async_apply(hass: HomeAssistant, plan: Plan) -> str:
-    """Apply a plan, serialised; returns nothing, reloaded, restart or skipped.
+    """Apply a plan, serialised; returns nothing, reloaded, refused, restart or skipped.
     Its ESPHome nodes are owed first, then flashed now or after the restart."""
     await async_queue_esphome(hass, plan.esphome)
     outcome = await _apply(hass, plan)
