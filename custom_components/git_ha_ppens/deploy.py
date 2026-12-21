@@ -129,7 +129,6 @@ async def async_plan_pull(hass: HomeAssistant, git: GitManager, pre_pull_head: s
     plan = Plan()
     if owed := hass.data.get(RESTART_OWED):
         plan.add("(pull)", f"a restart is still owed ({owed})", None)
-    _merge_owed_reloads(hass, plan)
     try:
         plan.head = await git.get_head_sha()
         base = hass.data.get(APPLIED) or pre_pull_head
@@ -142,10 +141,12 @@ async def async_plan_pull(hass: HomeAssistant, git: GitManager, pre_pull_head: s
                 paths = await git.diff_name_only(start, end, strict=True)
                 paths = [p for p in paths if p not in skip and not (box and p.startswith(ESPHOME_DIR))]
                 changes += await read_changes(git, start, end, paths)
-        return await hass.async_add_executor_job(build_plan, changes, plan)
+        plan = await hass.async_add_executor_job(build_plan, changes, plan)
     except Exception as err:  # noqa: BLE001 - fail closed on anything unexpected
         plan.add("(pull)", f"planning failed: {type(err).__name__}: {err}", None)
-        return plan
+    # After the plan, so a refused pull's paths the base..merged range plans again are not listed twice.
+    _merge_owed_reloads(hass, plan)
+    return plan
 
 
 class _Errors(logging.Handler):
@@ -240,12 +241,7 @@ async def _reload(hass: HomeAssistant, plan: Plan) -> tuple[str | None, list[str
                         "dashboards": list(plan.dashboards),
                         "helpers": list(plan.helpers),
                         "gone": list(plan.gone),
-                        "reasons": [
-                            r
-                            for r in plan.reasons
-                            if not r.startswith("(owed) ")
-                        ]
-                        or ["(owed) refused reload pending retry"],
+                        "reasons": list(plan.reasons),
                         "before": before,
                     }
                     # Return immediately so dashboard refresh or _outside_new_config cannot
