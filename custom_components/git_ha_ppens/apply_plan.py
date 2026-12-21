@@ -54,6 +54,7 @@ PREFIX_RELOADS: dict[str, tuple[str, str]] = {
     "blueprints/script/": ("script", "reload"),
     "blueprints/template/": ("template", "reload"),
     "custom_sentences/": ("conversation", "reload"),
+    "lightdesk/": ("tyc_lightdesk", "reload"),
 }
 # HA writes these itself (UI editors reload them, bans live in memory), so a
 # box-side commit of them is already live; a pulled one is not.
@@ -103,7 +104,8 @@ ORDER = (
     "input_boolean", "input_button", "input_datetime", "input_number",
     "input_select", "input_text", "timer", "template", "statistics",
     "derivative", "group", "rest", "command_line", "mqtt", "rest_command",
-    "intent_script", "conversation", "scene", "script", "automation",
+    "intent_script", "conversation", "scene", "tyc_lightdesk", "script",
+    "automation",
 )
 
 
