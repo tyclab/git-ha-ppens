@@ -80,7 +80,8 @@ The patched code is marked `LOCAL PATCH` in the source.
    restart goes on.
 10. **Remove what a dead fetch left behind.** A fetch that dies leaves its partial download as
     `.git/objects/pack/tmp_pack_*`, and git's automatic maintenance never removes it. Before each
-    fetch, those older than one hour are deleted; the age keeps a pack git is still writing.
+    periodic fetch and each call of the fetch service, those older than one hour are deleted; the
+    age keeps a pack git is still writing.
 
 The mapping in patch 2 knows one repository layout: `packages/`, `blueprints/`, `custom_sentences/`,
 `lightdesk/`, `dashboards/` and `esphome/` at the top level, and tooling files Home Assistant never
