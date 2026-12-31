@@ -434,7 +434,8 @@ def _register_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Handle the push service call."""
         try:
             git_manager, coordinator = _get_manager_and_coordinator(call)
-            commits_pushed = await git_manager.push()
+            async with coordinator.git_lock:  # LOCAL PATCH (tycstation)
+                commits_pushed = await git_manager.push()
             coordinator.record_push_time()
 
             hass.bus.async_fire(
@@ -455,13 +456,14 @@ def _register_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
             git_manager, coordinator = _get_manager_and_coordinator(call)
             # LOCAL PATCH (tycstation): same changed-file payload and apply
             # plan as the auto-pull (deploy.py), so a manual pull applies too.
-            pre_pull_head = await git_manager.get_head_sha()
-            commits_pulled = await git_manager.pull(
-                backup=True, validate=coordinator.pre_deploy_validator()
-            )
-            coordinator.record_pull_time()
-            changed_files = await git_manager.diff_name_only(pre_pull_head)
-            plan = await async_plan_pull(hass, git_manager, pre_pull_head)
+            async with coordinator.git_lock:
+                pre_pull_head = await git_manager.get_head_sha()
+                commits_pulled = await git_manager.pull(
+                    backup=True, validate=coordinator.pre_deploy_validator()
+                )
+                coordinator.record_pull_time()
+                changed_files = await git_manager.diff_name_only(pre_pull_head)
+                plan = await async_plan_pull(hass, git_manager, pre_pull_head)
 
             hass.bus.async_fire(
                 EVENT_PULL,
@@ -508,7 +510,8 @@ def _register_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
         """Handle the fetch service call."""
         try:
             git_manager, coordinator = _get_manager_and_coordinator(call)
-            await git_manager.fetch()
+            async with coordinator.git_lock:  # LOCAL PATCH (tycstation)
+                await git_manager.fetch()
             coordinator._last_fetch_time = datetime.now(tz=timezone.utc)
 
             hass.bus.async_fire(EVENT_FETCH, {"auto": False})
@@ -543,23 +546,24 @@ def _register_services(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 except GitError:
                     pass
 
-            # Commit first
-            commit_info = await git_manager.commit(message)
-            if commit_info:
-                hass.bus.async_fire(
-                    EVENT_COMMIT,
-                    {
-                        "hash": commit_info.hash_short,
-                        "message": commit_info.message,
-                        "author": commit_info.author,
-                    },
-                )
-                _LOGGER.info(
-                    "Sync - committed: %s", commit_info.hash_short
-                )
+            async with coordinator.git_lock:  # LOCAL PATCH (tycstation)
+                # Commit first
+                commit_info = await git_manager.commit(message)
+                if commit_info:
+                    hass.bus.async_fire(
+                        EVENT_COMMIT,
+                        {
+                            "hash": commit_info.hash_short,
+                            "message": commit_info.message,
+                            "author": commit_info.author,
+                        },
+                    )
+                    _LOGGER.info(
+                        "Sync - committed: %s", commit_info.hash_short
+                    )
 
-            # Then push
-            commits_pushed = await git_manager.push()
+                # Then push
+                commits_pushed = await git_manager.push()
             coordinator.record_push_time()
             hass.bus.async_fire(
                 EVENT_PUSH, {"commits_pushed": commits_pushed}
