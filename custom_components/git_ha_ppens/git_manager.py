@@ -20,7 +20,7 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# LOCAL PATCH (tycstation): older than any pack git is still writing.
+# LOCAL PATCH (tycstation): the age from which a partial pack can be a left-over.
 STALE_TMP_PACK_SECONDS = 3600
 
 
@@ -629,7 +629,7 @@ class GitManager:
         # protected `main`, so both would publish an unreviewed — possibly
         # conflicted — tree. The pre-deploy-checked pull path heals divergence
         # here.
-        await self._run_git("fetch", "origin", branch, check=False)
+        await self._run_fetching_git("fetch", "origin", branch, check=False)
         behind = 0
         ab_output = await self._run_git(
             "rev-list", "--left-right", "--count", f"HEAD...origin/{branch}",
@@ -659,36 +659,71 @@ class GitManager:
                 "Remote 'origin' is not configured."
             )
 
-        await asyncio.to_thread(self._remove_stale_tmp_packs)
         branch = await self._run_git("rev-parse", "--abbrev-ref", "HEAD")
-        await self._run_git("fetch", "origin", branch)
+        await self._run_fetching_git("fetch", "origin", branch)
         _LOGGER.debug("Fetched from origin/%s", branch)
 
-    def _remove_stale_tmp_packs(self) -> None:
-        """LOCAL PATCH (tycstation): delete the partial packs of dead fetches.
+    async def _run_fetching_git(self, *args: str, check: bool = True) -> str:
+        """LOCAL PATCH (tycstation): run a git command that downloads a pack.
 
-        A fetch that dies leaves its download as `tmp_pack_*`, and git's
-        automatic maintenance never removes it (git 2.54). A fetch that keeps
-        failing would fill the disk, one pack per try.
+        First delete the partial packs of dead fetches. A fetch that dies leaves
+        its download as `tmp_pack_*`, and git's automatic maintenance never
+        removes it (git 2.54). A fetch that keeps failing would fill the disk,
+        one pack per try.
         """
-        count = size = 0
-        for path in Path(self._repo_path, ".git/objects/pack").glob("tmp_pack_*"):
+        common_dir = await self._run_git("rev-parse", "--git-common-dir", check=False)
+        if common_dir:
+            await asyncio.to_thread(
+                self._remove_stale_tmp_packs, Path(self._repo_path, common_dir)
+            )
+        return await self._run_git(*args, check=check)
+
+    def _remove_stale_tmp_packs(self, common_dir: Path) -> None:
+        """Delete the partial packs older than an hour that no process holds open."""
+        packs = Path(os.path.realpath(common_dir), "objects", "pack")
+        if os.path.realpath(packs) != str(packs):
+            # A link leads into another repository, whose git may run elsewhere.
+            return
+        stale = {}
+        for path in packs.glob("tmp_pack_*"):
             try:
-                stat = path.stat()
-                if time.time() - stat.st_mtime <= STALE_TMP_PACK_SECONDS:
-                    continue
+                stat = path.lstat()
+            except OSError:
+                continue
+            if time.time() - stat.st_mtime > STALE_TMP_PACK_SECONDS:
+                stale[path] = stat.st_size
+        if not stale:
+            return
+        # A git that stalled writes again later: its pack is old but not left over.
+        held = self._open_file_names()
+        count = size = 0
+        for path, path_size in stale.items():
+            if path.name in held:
+                continue
+            try:
                 path.unlink()
             except OSError as err:
                 _LOGGER.warning("Could not remove left-over pack %s: %s", path, err)
                 continue
             count += 1
-            size += stat.st_size
+            size += path_size
         if count:
             _LOGGER.warning(
                 "Removed %d left-over pack files of failed fetches (%d bytes)",
                 count,
                 size,
             )
+
+    @staticmethod
+    def _open_file_names() -> set[str]:
+        """Return the names of the files that running processes hold open."""
+        names = set()
+        for descriptor in Path("/proc").glob("[0-9]*/fd/*"):
+            try:
+                names.add(os.path.basename(os.readlink(descriptor)))
+            except OSError:  # closed meanwhile
+                continue
+        return names
 
     async def pull(
         self,
@@ -752,7 +787,7 @@ class GitManager:
         try:
             # --no-rebase: without a pull strategy configured, git 2.33+ refuses
             # divergent branches outright, so the merge below never starts.
-            await self._run_git("pull", "--no-rebase", "origin", branch)
+            await self._run_fetching_git("pull", "--no-rebase", "origin", branch)
         except GitError as err:
             # LOCAL PATCH (tycstation): a conflicted merge leaves conflict
             # markers in the live config, and the next auto-commit would
