@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -18,6 +19,9 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# LOCAL PATCH (tycstation): older than any pack git is still writing.
+STALE_TMP_PACK_SECONDS = 3600
 
 
 @dataclass
@@ -655,9 +659,36 @@ class GitManager:
                 "Remote 'origin' is not configured."
             )
 
+        await asyncio.to_thread(self._remove_stale_tmp_packs)
         branch = await self._run_git("rev-parse", "--abbrev-ref", "HEAD")
         await self._run_git("fetch", "origin", branch)
         _LOGGER.debug("Fetched from origin/%s", branch)
+
+    def _remove_stale_tmp_packs(self) -> None:
+        """LOCAL PATCH (tycstation): delete the partial packs of dead fetches.
+
+        A fetch that dies leaves its download as `tmp_pack_*`, and git's
+        automatic maintenance never removes it (git 2.54). A fetch that keeps
+        failing would fill the disk, one pack per try.
+        """
+        count = size = 0
+        for path in Path(self._repo_path, ".git/objects/pack").glob("tmp_pack_*"):
+            try:
+                stat = path.stat()
+                if time.time() - stat.st_mtime <= STALE_TMP_PACK_SECONDS:
+                    continue
+                path.unlink()
+            except OSError as err:
+                _LOGGER.warning("Could not remove left-over pack %s: %s", path, err)
+                continue
+            count += 1
+            size += stat.st_size
+        if count:
+            _LOGGER.warning(
+                "Removed %d left-over pack files of failed fetches (%d bytes)",
+                count,
+                size,
+            )
 
     async def pull(
         self,
